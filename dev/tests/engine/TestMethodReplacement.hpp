@@ -65,6 +65,16 @@ private:
     MethodReplacement replacement_{queue_, @selector(addResidencySet:), reinterpret_cast<IMP>(recordAdd)};
 };
 
+// An encoder of the class the backend's are, which Metal picks per device and
+// validation setting.
+inline id<MTLComputeCommandEncoder> encoderProbe() {
+    id<MTLCommandBuffer> command = [[MTLCreateSystemDefaultDevice() newCommandQueue] commandBuffer];
+    id<MTLComputeCommandEncoder> encoder =
+        [command computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+    [encoder endEncoding];
+    return encoder;
+}
+
 // Records the resources compute encoders make resident for their dispatches
 // (useResources:count:usage:) while it lives, call by call: Metal offers no
 // way to read them back. Arm it before the commands it observes.
@@ -104,16 +114,32 @@ private:
         reinterpret_cast<UseResources>(original)(encoder, selector, resources, count, usage);
     }
 
-    // An encoder of the class the backend's are, which Metal picks per
-    // device and validation setting.
-    static id<MTLComputeCommandEncoder> probe() {
-        id<MTLCommandBuffer> command = [[MTLCreateSystemDefaultDevice() newCommandQueue] commandBuffer];
-        id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
-        [encoder endEncoding];
-        return encoder;
+    MethodReplacement replacement_{encoderProbe(), @selector(useResources:count:usage:),
+                                   reinterpret_cast<IMP>(recordUse)};
+};
+
+// Counts the barriers compute encoders take between their dispatches
+// (memoryBarrierWithScope:) while it lives. Arm it before the commands it
+// observes.
+class EncoderBarriers final {
+public:
+    EncoderBarriers() {
+        original = replacement_.original;
+        count = 0;
     }
 
-    MethodReplacement replacement_{probe(), @selector(useResources:count:usage:), reinterpret_cast<IMP>(recordUse)};
+    static inline size_t count = 0;
+
+private:
+    static inline IMP original = nullptr;
+
+    static void countBarrier(id encoder, SEL selector, MTLBarrierScope scope) {
+        ++count;
+        reinterpret_cast<void (*)(id, SEL, MTLBarrierScope)>(original)(encoder, selector, scope);
+    }
+
+    MethodReplacement replacement_{encoderProbe(), @selector(memoryBarrierWithScope:),
+                                   reinterpret_cast<IMP>(countBarrier)};
 };
 
 } // namespace splash::test

@@ -33,6 +33,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -61,6 +62,7 @@ using splash::metal::IndirectGrid;
 using splash::metal::MetalBackend;
 using splash::metal::MetalBackendError;
 using splash::metal::SharedEvent;
+using splash::test::EncoderBarriers;
 using splash::test::EncoderUses;
 using splash::test::MethodReplacement;
 using splash::test::QueueSets;
@@ -1657,6 +1659,130 @@ void encodersDeclareEachUseOnce(const std::string &metallibPath) {
     std::cout << "PASS encoders declare each use once\n";
 }
 
+// An encoder takes a barrier only where a dispatch shares memory with an
+// earlier one and either writes it: through bindings, by the bytes of their
+// views; through an indirect grid; through the buffers dispatches list, all of
+// them one piece of memory; and through what a table reaches, another. A
+// dispatch that waits for none runs beside the first ones, ahead of the
+// barrier of an earlier one. Work on two sides of an event step needs no
+// barrier, as its encoders follow each other.
+void dispatchesWaitOnlyForWhatTheyShare(const std::string &metallibPath) {
+    EncoderBarriers barriers;
+    MetalBackend backend(metallibPath);
+    constexpr uint64_t kBytes = 256;
+    static constexpr uint32_t kCount = 4, kNone = 0;
+    const auto buffer = [&](BufferReach reach = BufferReach::Bound) {
+        MetalBuffer made = backend.allocateBuffer(kBytes, BufferStorage::Shared, "shared", reach);
+        std::memset(made.contents(), 0, kBytes);
+        return made;
+    };
+    const MetalBuffer a = buffer(), b = buffer(), c = buffer(), d = buffer(), grid = buffer();
+    const MetalBuffer x = buffer(), y = buffer(), leaf = buffer(BufferReach::Addressed), table = buffer();
+    const MetalBuffer mismatches = buffer();
+    std::fill_n(static_cast<uint32_t *>(grid.contents()), 3, 1u);
+    *static_cast<uint64_t *>(table.contents()) = leaf.gpuAddress();
+    backend.setTableReach(backend.view(table, 0, sizeof(uint64_t)), std::span(&leaf, 1));
+    const auto half = [&](const MetalBuffer &whole, uint64_t which) {
+        return backend.view(whole, which * kBytes / 2, kBytes / 2);
+    };
+    const auto copy = [](const MetalBuffer &from, const MetalBuffer &to) {
+        return ComputeDispatch{"test_copy_u32", {{0, from}, {1, to}}, {{2, &kCount, sizeof(kCount)}},
+                               {1, 1, 1}, {kCount, 1, 1}};
+    };
+    // Kernels that touch no word: the test is what the encoder waits for.
+    static constexpr uint32_t kNothing[2] = {0, 0};
+    const auto list = [](const MetalBuffer &listed, uint32_t index, bool writes) {
+        return splash::metal::AddressTable{index, std::make_shared<std::vector<MetalBuffer>>(1, listed), writes};
+    };
+    const auto writeListed = [&](const MetalBuffer &listed) {
+        return ComputeDispatch{.pipelineName = "address_table_write_u32",
+                               .bytes = {{0, kNothing, sizeof(kNothing)}},
+                               .threadgroups = {1, 1, 1},
+                               .threadsPerThreadgroup = {1, 1, 1},
+                               .addresses = list(listed, 1, true)};
+    };
+    const auto readListed = [&](const MetalBuffer &listed, const MetalBuffer &found) {
+        return ComputeDispatch{.pipelineName = "address_table_check_u32",
+                               .buffers = {{0, found}},
+                               .bytes = {{1, kNothing, sizeof(kNothing)}},
+                               .threadgroups = {1, 1, 1},
+                               .threadsPerThreadgroup = {1, 1, 1},
+                               .addresses = list(listed, 2, false)};
+    };
+    const auto writeTable = [&] {
+        return ComputeDispatch{"addressed_write_u32", {{0, table}},
+                               {{1, &kNone, sizeof(kNone)}, {2, &kNone, sizeof(kNone)}}, {1, 1, 1}, {1, 1, 1}};
+    };
+    ComputeDispatch gridded = copy(b, c);
+    gridded.indirectThreadgroups = {grid, 0};
+    SharedEvent event = backend.newSharedEvent();
+    const std::vector<EventStep> signal{{1, event, 1, EventStep::Kind::Signal}};
+
+    const auto expect = [&](size_t expected, std::vector<ComputeDispatch> dispatches, const std::string &what,
+                            std::span<const EventStep> steps = {}) {
+        EncoderBarriers::count = 0;
+        (void)backend.submitCommandAsync(Command{dispatches, steps}).wait();
+        require(EncoderBarriers::count == expected, what + " took " + std::to_string(EncoderBarriers::count) +
+                                                        " barriers instead of " + std::to_string(expected));
+    };
+    expect(0, {copy(a, b), copy(a, c)}, "two reads of a buffer");
+    expect(0, {copy(a, half(b, 0)), copy(a, half(b, 1))}, "writes of apart bytes of a buffer");
+    expect(1, {copy(a, b), copy(b, c)}, "a read of what was written");
+    expect(1, {copy(a, b), copy(c, a)}, "a write of what was read");
+    expect(1, {copy(a, b), copy(c, b)}, "two writes of the same bytes");
+    expect(1, {copy(a, b), copy(b, c), copy(a, d)}, "a dispatch that shares nothing behind one that waits");
+    expect(1, {copy(a, grid), gridded}, "a grid an earlier dispatch wrote");
+    expect(0, {copy(a, d), gridded}, "a grid nothing wrote");
+    expect(0, {readListed(x, half(mismatches, 0)), readListed(x, half(mismatches, 1))}, "two reads of listed buffers");
+    expect(1, {writeListed(x), readListed(x, mismatches)}, "a read of a listed buffer another list wrote");
+    expect(1, {writeListed(x), copy(x, b)}, "a binding of a buffer written through a list");
+    expect(1, {copy(a, x), readListed(x, mismatches)}, "a list of a buffer written through a binding");
+    expect(1, {writeListed(x), writeListed(y)}, "writes through two lists");
+    expect(1, {writeTable(), copy(leaf, b)}, "a binding of a buffer written through a table");
+    expect(1, {writeTable(), readListed(leaf, mismatches)}, "a list of a buffer written through a table");
+    expect(0, {writeTable(), copy(a, b)}, "a table and buffers it does not reach");
+    expect(0, {copy(a, b), copy(b, c)}, "work on two sides of an event step", signal);
+    std::cout << "PASS dispatches wait only for what they share\n";
+}
+
+// Commands of copies among views of a few buffers, chosen at random so that
+// most share memory with others, leave every word as the copies one by one do.
+void dispatchesReadWhatTheirOrderGives(const std::string &metallibPath) {
+    constexpr uint32_t kWords = 4096, kBuffers = 4, kCommands = 40, kCopies = 200;
+    MetalBackend backend(metallibPath);
+    std::mt19937 random(20261223);
+    const auto below = [&](uint32_t bound) { return std::uniform_int_distribution<uint32_t>(0, bound - 1)(random); };
+    std::vector<MetalBuffer> buffers;
+    std::vector<std::vector<uint32_t>> expected(kBuffers, std::vector<uint32_t>(kWords));
+    for (uint32_t index = 0; index < kBuffers; ++index) {
+        buffers.push_back(sharedBuffer(backend, kWords * sizeof(uint32_t)));
+        std::ranges::generate(expected[index], std::ref(random));
+        std::ranges::copy(expected[index], static_cast<uint32_t *>(buffers[index].contents()));
+    }
+    for (uint32_t command = 0; command < kCommands; ++command) {
+        std::vector<uint32_t> counts(kCopies);
+        std::vector<ComputeDispatch> dispatches;
+        for (uint32_t &count : counts) {
+            count = 1 + below(kWords / 4);
+            const uint32_t from = below(kBuffers), to = (from + 1 + below(kBuffers - 1)) % kBuffers;
+            const uint32_t source = below(kWords - count + 1), destination = below(kWords - count + 1);
+            const auto view = [&](uint32_t buffer, uint32_t first) {
+                return backend.view(buffers[buffer], first * sizeof(uint32_t), count * sizeof(uint32_t));
+            };
+            dispatches.push_back({"test_copy_u32", {{0, view(from, source)}, {1, view(to, destination)}},
+                                  {{2, &count, sizeof(count)}}, {(count + 63) / 64, 1, 1}, {64, 1, 1}});
+            std::copy_n(expected[from].begin() + source, count, expected[to].begin() + destination);
+        }
+        (void)backend.submitCommandAsync(dispatches).wait();
+        for (uint32_t index = 0; index < kBuffers; ++index)
+            require(std::ranges::equal(expected[index],
+                                       std::span(static_cast<const uint32_t *>(buffers[index].contents()), kWords)),
+                    "command " + std::to_string(command) + " left buffer " + std::to_string(index) +
+                        " other words than its copies one by one");
+    }
+    std::cout << "PASS dispatches read what their order gives\n";
+}
+
 // Bindings of consecutive entries reach Metal as one run, each buffer at its
 // own offset, in whatever order the dispatch lists them.
 void bindingRunsKeepOffsets(MetalBackend &backend) {
@@ -2851,12 +2977,12 @@ void unbuiltSecondPartLeavesTheFirstAlone(const std::string &metallibPath) {
 std::atomic<unsigned> encodersLeft{0};
 IMP originalEncoderAfterCommit = nullptr;
 // Hands out encoders until encodersLeft runs out, then none.
-id encoderUntilExhausted(id command, SEL selector) {
+id encoderUntilExhausted(id command, SEL selector, MTLDispatchType type) {
     if (encodersLeft.fetch_sub(1) == 0) {
         encodersLeft = 0;
         return nil;
     }
-    return reinterpret_cast<id (*)(id, SEL)>(originalEncoderAfterCommit)(command, selector);
+    return reinterpret_cast<id (*)(id, SEL, MTLDispatchType)>(originalEncoderAfterCommit)(command, selector, type);
 }
 
 // The command queue gives this many more Metal command buffers, then none.
@@ -2889,7 +3015,7 @@ void encodingFailureAfterACommit(const std::string &metallibPath) {
         id<MTLCommandBuffer> command = [[MTLCreateSystemDefaultDevice() newCommandQueue] commandBuffer];
         {
             encodersLeft = 1;
-            MethodReplacement encoders(command, @selector(computeCommandEncoder),
+            MethodReplacement encoders(command, @selector(computeCommandEncoderWithDispatchType:),
                                        reinterpret_cast<IMP>(encoderUntilExhausted));
             originalEncoderAfterCommit = encoders.original;
             rejects([&] { (void)backend.submitCommandAsync(Command{dispatches, steps}); },
@@ -2967,7 +3093,7 @@ void tailMetalCannotEncodeIsLeftOut(const std::string &metallibPath) {
             const uint32_t before = *value;
             if (noEncoder) {
                 encodersLeft = 2;
-                MethodReplacement encoders(command, @selector(computeCommandEncoder),
+                MethodReplacement encoders(command, @selector(computeCommandEncoderWithDispatchType:),
                                            reinterpret_cast<IMP>(encoderUntilExhausted));
                 originalEncoderAfterCommit = encoders.original;
                 submit();
@@ -4065,6 +4191,8 @@ std::span<const splash::test::TestCase> behaviourTests() {
         {"addressTables", [] { addressTables(metallib); }},
         {"tablesBringWhatTheyReach", [] { tablesBringWhatTheyReach(metallib); }},
         {"encodersDeclareEachUseOnce", [] { encodersDeclareEachUseOnce(metallib); }},
+        {"dispatchesWaitOnlyForWhatTheyShare", [] { dispatchesWaitOnlyForWhatTheyShare(metallib); }},
+        {"dispatchesReadWhatTheirOrderGives", [] { dispatchesReadWhatTheirOrderGives(metallib); }},
         {"run", [] { run(metallib); }},
     };
     return kTests;

@@ -2411,6 +2411,19 @@ cycle ten times longer. Whatever an encoder makes resident brings what its bytes
 reach as a table, listed or reached through another table as well as bound: a
 kernel may follow an address to the entries of the table it names.
 
+An encoder is concurrent: its dispatches run side by side except where one needs
+another's bytes (`EncodingOrder` in `MetalBackend.mm`). Each takes the level past
+the highest of the earlier ones that write bytes it touches or touch bytes it
+writes (`metal/DispatchOrder.hpp`); the encoder takes the dispatches by level,
+with a buffer barrier between two, so each reads what the command's own order
+gives it. A binding touches the bytes of its view, and writes them unless the
+pipeline's reflection says the function only reads the entry. All memory the
+command's tables reach counts as one piece, which every dispatch that binds a
+table writes, and all its dispatches list as another. An event step ends the
+encoder and starts the order anew. On an M5 Ultra this alone took greedy
+decoding of DeepSeek-V4.1-Flash from 62.6 to 64.7 tok/s (the means of four runs
+each, 60.1 to 64.8 and 64.0 to 66.4).
+
 KV pages live in extents: ordinary shared Metal buffers of one size per pool,
 between half and one and a half times 128 MiB, in which every tensor region of
 each attention layer starts 64 KiB-aligned, sized to leave the fewest of the

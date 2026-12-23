@@ -1,6 +1,7 @@
 #import "MetalBackend.hpp"
 #include "AwakeClock.hpp"
 #include "CommandWatchdog.hpp"
+#include "DispatchOrder.hpp"
 #include "Residency.hpp"
 #include "StderrLine.hpp"
 #ifdef SPLASH_BACKEND_INSTRUMENTATION
@@ -333,14 +334,20 @@ id<MTLLibrary> loadLibrary(id<MTLDevice> device, const std::string &metallibPath
     return library;
 }
 
+// A pipeline and the buffer entries its function may write, one bit each:
+// every entry but those its reflection names as only read or as unused.
+struct Pipeline {
+    __strong id<MTLComputePipelineState> state = nil;
+    uint32_t writes = ~uint32_t{0};
+};
+
 // The pipeline of function `name` of `source` at these function constants,
 // and with `stagedExpertTiles` (an instrumented backend's,
 // BackendInstrumentation::stageExpertTiles) kMoeStagedOnly true where the
 // function declares it. It touches no backend state, and Metal's device and
 // library are thread-safe, so any thread may create one.
-id<MTLComputePipelineState> createPipeline(id<MTLDevice> device, id<MTLLibrary> source,
-                                           std::string_view name, std::span<const uint32_t> constants,
-                                           [[maybe_unused]] bool stagedExpertTiles) {
+Pipeline createPipeline(id<MTLDevice> device, id<MTLLibrary> source, std::string_view name,
+                        std::span<const uint32_t> constants, [[maybe_unused]] bool stagedExpertTiles) {
     NSString *key = checkedNSString(name, "pipeline name");
     NSError *error = nil;
     id<MTLFunction> function = nil;
@@ -363,13 +370,21 @@ id<MTLComputePipelineState> createPipeline(id<MTLDevice> device, id<MTLLibrary> 
             "missing Metal function: " + std::string(name) +
             (error ? ": " + errorDescription(error) : ""));
     }
-    id<MTLComputePipelineState> result =
-        [device newComputePipelineStateWithFunction:function error:&error];
-    if (!result) {
+    MTLComputePipelineReflection *reflection = nil;
+    Pipeline result;
+    result.state = [device newComputePipelineStateWithFunction:function
+                                                       options:MTLPipelineOptionBindingInfo
+                                                    reflection:&reflection
+                                                         error:&error];
+    if (!result.state) {
         throw MetalBackendError(
             "unable to create Metal pipeline " + std::string(name) +
             ": " + errorDescription(error));
     }
+    for (id<MTLBinding> binding in reflection.bindings)
+        if (binding.type == MTLBindingTypeBuffer && binding.index < kBufferArgumentEntries &&
+            (!binding.used || binding.access == MTLBindingAccessReadOnly))
+            result.writes &= ~(uint32_t{1} << binding.index);
     return result;
 }
 
@@ -430,6 +445,12 @@ struct MetalAllocation {
     // The last encoder that declared the buffer for reading, and for reading
     // and writing (MetalBackend::Impl::EncoderResidency, its only writer).
     uint64_t declaredIn[2] = {};
+    // Its place in the run a concurrent encoder's order is made for, and the
+    // last part of a command whose dispatches reach it by address: through a
+    // table's reach, and through a list of their own (EncodingOrder, their only
+    // writer).
+    DispatchOrder::Memory order;
+    uint64_t pagedIn = 0, listedIn = 0;
 
     // Takes the buffer, which joins the residency set and the accounting.
     void attach(id<MTLBuffer> allocated) {
@@ -1189,7 +1210,7 @@ struct MetalBackend::Impl {
         uint64_t threadCount = 0;
         // The argument table entries its buffers take, one bit each.
         uint32_t bufferIndices = 0;
-        __strong id<MTLComputePipelineState> pipeline = nil;
+        Pipeline pipeline;
         // The index of its address table among its command's tables, or
         // kNoTable.
         static constexpr size_t kNoTable = SIZE_MAX;
@@ -1282,6 +1303,25 @@ struct MetalBackend::Impl {
                 reach(*view->allocation, view->offsetBytes, view->lengthBytes);
         }
 
+        // Stamps every allocation reach() would declare for these bytes as
+        // reached through a table in `part`; whether a table lies in them.
+        bool markPaged(const MetalAllocation &allocation, uint64_t offsetBytes, uint64_t lengthBytes, uint64_t part) {
+            bool table = false;
+            for (const TableReach &range : allocation.reaches) {
+                if (range.offsetBytes >= offsetBytes + lengthBytes ||
+                    offsetBytes >= range.offsetBytes + range.lengthBytes)
+                    continue;
+                table = true;
+                Reach &resolved = resolve(range.reached);
+                if (resolved.pagedIn == part) continue;
+                resolved.pagedIn = part;
+                for (MetalAllocation *reached : resolved.allocations) reached->pagedIn = part;
+                for (const ReachedTable &next : resolved.tables)
+                    (void)markPaged(*next.allocation, next.offsetBytes, next.lengthBytes, part);
+            }
+            return table;
+        }
+
     private:
         // A view a reach names whose allocation is a table.
         struct ReachedTable {
@@ -1299,6 +1339,7 @@ struct MetalBackend::Impl {
             std::vector<MetalAllocation *> allocations;
             std::vector<ReachedTable> tables;
             uint64_t declaredIn = 0;
+            uint64_t pagedIn = 0;
         };
 
         Reach &resolve(const std::shared_ptr<const std::vector<ReachedView>> &source) {
@@ -1343,6 +1384,112 @@ struct MetalBackend::Impl {
     };
 
     EncoderStamps encoderStamps;
+
+    // What EncodingOrder keeps between the parts it orders: its room, their
+    // count, and what stands for all memory reached through tables and for all
+    // that dispatches list. Used only by the submitting thread.
+    struct OrderState {
+        DispatchOrder order;
+        uint64_t parts = 0;
+        DispatchOrder::Memory paged, listed;
+    };
+
+    // The order in which concurrent encoders take a part's dispatches
+    // (DispatchOrder), a run at a time: a run ends where its encoder does, at
+    // an event step or the join of a host step's beside dispatches.
+    //
+    // A binding touches the bytes of its view, and writes them unless the
+    // pipeline only reads the entry (Pipeline::writes). Which bytes a kernel
+    // follows an address to is not known here, so all memory the part's tables
+    // reach counts as one piece, and all its dispatches list as another, or the
+    // same one where a buffer is in both. A dispatch that binds or lists a
+    // table writes the first; one that lists buffers touches the second as it
+    // says (AddressTable::writes); a binding of such memory touches its piece.
+    class EncodingOrder final {
+    public:
+        struct Next {
+            size_t index = 0;
+            // Whether it follows a barrier.
+            bool barrier = false;
+        };
+
+        EncodingOrder(OrderState &state, EncoderResidency &residency, std::span<const PreparedDispatch> dispatches,
+                      std::span<const PreparedTable> tables, std::span<const EventStep> events)
+            : state_(state), residency_(residency), dispatches_(dispatches), tables_(tables), part_(++state.parts) {
+            const auto mark = [&](const MetalBuffer::Impl &view) {
+                (void)residency_.markPaged(*view.allocation, view.offsetBytes, view.lengthBytes, part_);
+            };
+            for (const PreparedDispatch &item : dispatches)
+                for (const BufferBinding &binding : item.source->buffers) mark(*binding.buffer.impl_);
+            for (const PreparedTable &table : tables)
+                for (const MetalBuffer::Impl *view : table.reaching) mark(*view);
+            for (const PreparedTable &table : tables)
+                for (MetalAllocation *listed : table.allocations) {
+                    listed->listedIn = part_;
+                    listedIsPaged_ = listedIsPaged_ || listed->pagedIn == part_;
+                }
+            for (const EventStep &step : events) {
+                ends_.push_back(step.before);
+                ends_.push_back(step.before + step.beside);
+            }
+            ends_.push_back(dispatches.size());
+            std::ranges::sort(ends_);
+        }
+
+        // The dispatch encoded after `encoded` others.
+        Next next(size_t encoded) {
+            if (encoded == end_) orderRun();
+            const size_t place = encoded - (end_ - run_.size());
+            return {run_[place].index, place && run_[place].level != run_[place - 1].level};
+        }
+
+    private:
+        void orderRun() {
+            const size_t start = end_;
+            end_ = *std::ranges::upper_bound(ends_, start);
+            state_.order.begin();
+            for (size_t index = start; index < end_; ++index) {
+                touch(dispatches_[index]);
+                state_.order.add(index);
+            }
+            run_ = state_.order.ordered();
+        }
+
+        void touch(const PreparedDispatch &item) {
+            const ComputeDispatch &dispatch = *item.source;
+            for (const BufferBinding &binding : dispatch.buffers)
+                touch(*binding.buffer.impl_, item.pipeline.writes >> binding.index & 1);
+            if (dispatch.indirectThreadgroups.buffer) touch(*dispatch.indirectThreadgroups.buffer.impl_, false);
+            if (item.table == PreparedDispatch::kNoTable) return;
+            state_.order.touch(listed(), 0, 1, dispatch.addresses.writes);
+            if (!tables_[item.table].reaching.empty()) state_.order.touch(state_.paged, 0, 1, true);
+        }
+
+        void touch(const MetalBuffer::Impl &view, bool writes) {
+            MetalAllocation &allocation = *view.allocation;
+            state_.order.touch(allocation.order, view.offsetBytes, view.offsetBytes + view.lengthBytes, writes);
+            if (allocation.pagedIn == part_) state_.order.touch(state_.paged, 0, 1, writes);
+            if (allocation.listedIn == part_) state_.order.touch(listed(), 0, 1, writes);
+            if (residency_.markPaged(allocation, view.offsetBytes, view.lengthBytes, part_))
+                state_.order.touch(state_.paged, 0, 1, true);
+        }
+
+        DispatchOrder::Memory &listed() { return listedIsPaged_ ? state_.paged : state_.listed; }
+
+        OrderState &state_;
+        EncoderResidency &residency_;
+        std::span<const PreparedDispatch> dispatches_;
+        std::span<const PreparedTable> tables_;
+        uint64_t part_ = 0;
+        bool listedIsPaged_ = false;
+        // The positions at which runs end, ascending, and the current run's
+        // end and order.
+        std::vector<size_t> ends_;
+        size_t end_ = 0;
+        std::span<const DispatchOrder::Entry> run_;
+    };
+
+    OrderState orderState;
 
     std::function<void()> operationGuard;
 
@@ -1468,7 +1615,7 @@ struct MetalBackend::Impl {
     // Looked up for every dispatch when its command is prepared, which the
     // GPU may be waiting for; a hit allocates nothing. Used only by the
     // submitting thread.
-    std::unordered_map<PipelineKey, id<MTLComputePipelineState>,
+    std::unordered_map<PipelineKey, Pipeline,
                        PipelineKeyHash, PipelineKeyEqual>
         pipelines;
     // From Ready on (MetalBackend::beginServing), the pipelines created since.
@@ -1548,12 +1695,12 @@ struct MetalBackend::Impl {
         if (!missing.empty()) {
             createPipelines(missing);
             for (PreparedDispatch &item : dispatches)
-                if (!item.pipeline)
+                if (!item.pipeline.state)
                     item.pipeline =
                         pipelines.find(PipelineKeyView{item.source->pipelineName, item.source->constants})->second;
         }
         for (const PreparedDispatch &item : dispatches)
-            if (item.threadCount > item.pipeline.maxTotalThreadsPerThreadgroup)
+            if (item.threadCount > item.pipeline.state.maxTotalThreadsPerThreadgroup)
                 throw MetalBackendError("threadsPerThreadgroup exceeds pipeline capability");
     }
 
@@ -1562,7 +1709,7 @@ struct MetalBackend::Impl {
     // first failure.
     void createPipelines(std::span<const PipelineKeyView> keys) {
         struct Creation {
-            __strong id<MTLComputePipelineState> pipeline = nil;
+            Pipeline pipeline;
             double milliseconds = 0;
             std::exception_ptr failure;
         };
@@ -1592,7 +1739,7 @@ struct MetalBackend::Impl {
             }
         });
         for (size_t index = 0; index < keys.size(); ++index) {
-            if (!creations[index].pipeline) continue;
+            if (!creations[index].pipeline.state) continue;
             const PipelineKeyView key = keys[index];
             pipelines.emplace(PipelineKey{std::string(key.name), {key.constants.begin(), key.constants.end()}},
                               creations[index].pipeline);
@@ -1631,7 +1778,7 @@ struct MetalBackend::Impl {
     // outside the cache.
     id<MTLComputePipelineState> newPipeline(id<MTLLibrary> source, std::string_view name) {
         const auto started = AwakeClock::now();
-        id<MTLComputePipelineState> result = createPipeline(device, source, name, {}, false);
+        id<MTLComputePipelineState> result = createPipeline(device, source, name, {}, false).state;
         noteCreated(name, {}, millisecondsSince(started));
         return result;
     }
@@ -2204,18 +2351,21 @@ struct MetalBackend::Impl {
                     __unsafe_unretained id<MTLBuffer> buffers[kBufferArgumentEntries];
                     NSUInteger offsets[kBufferArgumentEntries];
                     EncoderResidency encoderResidency(encoderStamps, tables);
-                    for (size_t index = 0; index < dispatches.size(); ++index) {
-                        encodeSteps(index);
-                        const PreparedDispatch &item = dispatches[index];
+                    EncodingOrder order(orderState, encoderResidency, dispatches, tables, events);
+                    for (size_t encoded = 0; encoded < dispatches.size(); ++encoded) {
+                        encodeSteps(encoded);
+                        const EncodingOrder::Next next = order.next(encoded);
+                        const PreparedDispatch &item = dispatches[next.index];
                         const ComputeDispatch &dispatch = *item.source;
                         if (!encoder) {
-                            encoder = [command computeCommandEncoder];
+                            encoder = [command computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
                             if (!encoder) {
                                 failEncoding("unable to create Metal compute encoder");
                             }
                             encoderResidency.begin(encoder);
                         }
-                        [encoder setComputePipelineState:item.pipeline];
+                        if (next.barrier) [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                        [encoder setComputePipelineState:item.pipeline.state];
                         for (const BufferBinding &binding : dispatch.buffers) {
                             const MetalBuffer::Impl &buffer = *binding.buffer.impl_;
                             buffers[binding.index] = buffer.allocation->buffer;
