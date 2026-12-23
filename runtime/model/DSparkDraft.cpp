@@ -13,8 +13,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <string_view>
 
 namespace splash::model {
 namespace {
@@ -357,6 +359,8 @@ void DSparkDraft::addDecode(metal::CommandGraph &graph, const DSparkDecodeBuffer
   const ops::MoeBuffers ffn{
       .input = s.x, .residual = s.zeros, .output = s.ffnOut, .scratch = s.moe, .lanes = lanes, .laneRows = s.blocks};
   const float scale = 1.0F / std::sqrt(float(kLatent));
+  const char *setting = std::getenv("SPLASH_DEEPSEEK_MATRIX");
+  const bool matrix = backend_.capabilities().appleGpuFamily >= 10 && !(setting && std::string_view(setting) == "0");
   ops::ManifoldHyperConnection::addInit(graph, buffers.input, s.streams, mhc_, rows);
   metal::MetalBuffer previous = s.firstMixes;
   for (uint32_t index = 0; index < layout.layers; ++index) {
@@ -385,7 +389,7 @@ void DSparkDraft::addDecode(metal::CommandGraph &graph, const DSparkDecodeBuffer
                                 {latents, ring(buffers.rings[index][lane]), slots}, {latents, {}, {}},
                                 laneRows(s.keyIndices, uint64_t{s.keyStride} * 4), laneRows(s.keyCounts, 4),
                                 layer.sinks, laneRows(s.scores, uint64_t{heads} * s.keyStride * 4), s.parts,
-                                laneRows(s.out, uint64_t{heads} * kLatent * 4), heads, s.keyStride, scale, block);
+                                laneRows(s.out, uint64_t{heads} * kLatent * 4), heads, s.keyStride, scale, block, matrix);
     }
     ops::LatentRotation::add(graph, s.out, true, layer.queryNorm.buffer, s.frequencies, s.positions,
                              s.rotatedBack, {heads, kLatent, pairs, true, ops::LatentRounding::Fp8, false, 0.0F},

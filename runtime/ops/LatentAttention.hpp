@@ -40,15 +40,19 @@ struct LatentAttention final {
   // (fp32 [heads]). `scores` (fp32 [rows][heads][keyStride]) holds the
   // weights between the passes, and `parts` (partBytes, none for many rows)
   // the sums over parts of the keys.
+  // `matrix` multiplies rows of LATENT_ATTENTION_MAX_HEADS heads on the
+  // neural accelerator, which a device has from Apple10 on.
   static void add(metal::CommandGraph &graph, metal::MetalBuffer q, const WindowLatents &window,
                   const CompressedKeys &compressed, metal::MetalBuffer indices, metal::MetalBuffer counts,
                   metal::MetalBuffer sinks, metal::MetalBuffer scores, metal::MetalBuffer parts,
-                  metal::MetalBuffer out, uint32_t heads, uint32_t keyStride, float scale, uint32_t rows);
+                  metal::MetalBuffer out, uint32_t heads, uint32_t keyStride, float scale, uint32_t rows,
+                  bool matrix = false);
   // The same with a pool of window latents and a pool of compressed ones.
   static void add(metal::CommandGraph &graph, metal::MetalBuffer q, metal::MetalBuffer window,
                   metal::MetalBuffer compressed, metal::MetalBuffer indices, metal::MetalBuffer counts,
                   metal::MetalBuffer sinks, metal::MetalBuffer scores, metal::MetalBuffer parts,
-                  metal::MetalBuffer out, uint32_t heads, uint32_t keyStride, float scale, uint32_t rows);
+                  metal::MetalBuffer out, uint32_t heads, uint32_t keyStride, float scale, uint32_t rows,
+                  bool matrix = false);
   // A step's key lists for add: indices (uint32 [rows][keyStride]) and
   // counts (uint32 [rows]) of each row's `window` window keys that end at
   // positions[row] (uint32 [rows]), as slots of a pool of `ring` latents

@@ -34,9 +34,11 @@ struct LatentIndex final {
     metal::MetalBuffer pageTable;
     SplashKvLayer kv{};
   };
+  // `matrix` multiplies rows of LATENT_INDEX_MAX_HEADS heads on the neural
+  // accelerator, which a device has from Apple10 on.
   static void addScores(metal::CommandGraph &graph, metal::MetalBuffer q, metal::MetalBuffer weights, PagedKeys keys,
                         metal::MetalBuffer positions, metal::MetalBuffer scores, uint32_t heads, uint32_t groups,
-                        uint32_t stride, uint32_t ratio, float weightScale, uint32_t rows);
+                        uint32_t stride, uint32_t ratio, float weightScale, uint32_t rows, bool matrix = false);
   // Groups `first` to first + groups - 1 of a KV source into a sequence's
   // pages (LatentStoreParams): their latents (bf16 [groups][512]) and index
   // keys (bf16 [groups][LATENT_INDEX_DIM]).

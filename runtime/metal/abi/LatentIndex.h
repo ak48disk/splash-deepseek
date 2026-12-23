@@ -18,6 +18,11 @@
 // The indexer's queries a threadgroup keeps: heads of LATENT_INDEX_DIM values.
 #define LATENT_INDEX_MAX_HEADS 32u
 #define LATENT_INDEX_DIM 128u
+// The scores pass on the neural accelerator (Apple10 on), of rows of
+// LATENT_INDEX_MAX_HEADS heads: a threadgroup scores
+// LATENT_INDEX_MATRIX_GROUPS groups of a row.
+#define LATENT_INDEX_MATRIX_THREADS 128u
+#define LATENT_INDEX_MATRIX_GROUPS 64u
 // The most rows a compressed group sums.
 #define LATENT_COMPRESS_MAX_RATIO 8u
 

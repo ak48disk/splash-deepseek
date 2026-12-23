@@ -41,6 +41,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -75,6 +76,13 @@ public:
   void addStateCommit(metal::CommandGraph &graph, QwenTargetCommitBuffers buffers,
                       const ops::StepRows &step) const override;
 
+  // The layers from the last KV source on read each row's window and that
+  // source's groups alone (tailLayer), so a prefill runs them only over the
+  // rows a boundary reads: a window's latents at the last layer, each through
+  // the windows of the layers below it. SPLASH_DEEPSEEK_CED=0 in the
+  // environment runs every row through every layer.
+  [[nodiscard]] uint32_t boundaryRows() const noexcept override;
+
   // The step scratch a target of `layout` keeps, whose prefill commands run
   // up to `prefillChunks` chunks and whose Engram rows stage rows of
   // `tableRowBytes` bytes.
@@ -85,6 +93,7 @@ public:
 private:
   struct Scratch;
   struct Rows;
+  struct Part;
 
   // A chunk's or a decode step's rows through a layer's Engram and attention
   // (the FFN's mix, routing and experts are addPrefill's and addDecode's).
@@ -93,7 +102,14 @@ private:
   void addAttention(metal::CommandGraph &graph, const Scratch &s, const ops::LinearScratch &linear, bool decode,
                     uint32_t index, std::span<const Rows> sequences, uint32_t rows,
                     const metal::MetalBuffer &normalized, const metal::MetalBuffer &previousMixes,
-                    std::span<const SplashKvLayer> kvLayers) const;
+                    std::span<const SplashKvLayer> kvLayers, bool sourced = false) const;
+  [[nodiscard]] std::optional<Part> tailPart(const QwenTargetPrefillChunk &chunk, uint32_t index,
+                                             std::span<const Rows> sequences) const;
+  void addLayers(metal::CommandGraph &graph, std::span<const QwenTargetPrefillChunk> chunks,
+                 std::span<const Part> parts, QwenPrefillLayers layers,
+                 std::span<const SplashKvLayer> kvLayers) const;
+  void addCaptures(metal::CommandGraph &graph, const QwenTargetPrefillChunk &chunk, uint32_t index,
+                   uint32_t slot) const;
   // A decode step's forward (addPrefill with a decode chunk).
   [[nodiscard]] std::vector<metal::MetalBuffer> addDecode(metal::CommandGraph &graph,
                                                           const QwenTargetPrefillChunk &chunk,
@@ -135,6 +151,11 @@ private:
   ops::ManifoldHyperShape mhc_{};
   ops::MoeShape moeShape_{};
   uint32_t prefillChunks_ = 0;
+  // The last KV source's layer, where a prefill may leave the rows no
+  // boundary reads; the layers' count where the layout has none.
+  uint32_t tailLayer_ = 0;
+  // Whether attention and indexers multiply on the neural accelerator.
+  bool matrix_ = false;
   // The RoPE inverse frequencies of the uncompressed layers and, YaRN's, of
   // the compressed ones; the first mix's weights of a step's rows (stream 0
   // alone); each Engram layer's gate weights (engram_gate, its weights'

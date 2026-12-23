@@ -324,6 +324,11 @@ struct QwenTargetPrefillSequence final {
   metal::MetalBuffer auxiliaryIn;
   metal::MetalBuffer auxiliaryOut;
   std::span<const QwenTargetImageRows> imageRows;
+  // Its rows [tailBegin, tailEnd) that a state boundary reads through the
+  // target's last layers (QwenTarget::boundaryRows): every row unless the
+  // target has such layers, none (0, 0) where no boundary reads any.
+  uint32_t tailBegin = 0;
+  uint32_t tailEnd = UINT32_MAX;
 };
 
 struct QwenTargetPrefillBuffers final {
@@ -622,6 +627,11 @@ public:
   // its indexer's pending keys). A family with auxiliary state folds it only
   // where it says so.
   [[nodiscard]] virtual bool foldsState() const noexcept;
+  // The rows before a state boundary (a cached state, or the prompt's end)
+  // that the target's last layers read, where a prefill may run those layers
+  // over them alone (QwenTargetPrefillSequence::tailBegin); 0 where every
+  // layer runs every row.
+  [[nodiscard]] virtual uint32_t boundaryRows() const noexcept { return 0; }
   // After a verify's acceptance in a step of `step`, the state after its
   // first `rows` rows of one lane, which the lane's next step would hold had
   // the lane retained exactly those, as a cached state stores it: the GDN

@@ -37,6 +37,14 @@
 #define LATENT_ATTENTION_MMA_THREADS 128u
 #define LATENT_ATTENTION_MMA_KEYS 64u
 #define LATENT_ATTENTION_MMA_VALUES 64u
+// The passes on the neural accelerator (Apple10 on), of rows of
+// LATENT_ATTENTION_MAX_HEADS heads: a scores threadgroup takes
+// LATENT_ATTENTION_MATRIX_KEYS keys of a row, a values threadgroup
+// LATENT_ATTENTION_MATRIX_VALUES of a row's latent values, each for every
+// head in LATENT_ATTENTION_MATRIX_THREADS threads.
+#define LATENT_ATTENTION_MATRIX_THREADS 128u
+#define LATENT_ATTENTION_MATRIX_KEYS 32u
+#define LATENT_ATTENTION_MATRIX_VALUES 128u
 // The most parts a values pass splits a row's keys into, so that a decode's
 // few rows fill the GPU: each part's sums apart, then added in part order
 // (latent_attention_sum).

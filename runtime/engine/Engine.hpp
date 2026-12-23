@@ -25,10 +25,16 @@
 namespace splash::engine {
 
 // Prefill checkpoints sit at multiples of this many tokens
-// (plannedCheckpoints) by default: two draft windows balance recovery
-// granularity and capture work.
+// (plannedCheckpoints) by default. Upstream takes two draft windows; here
+// eight: DeepSeek-V4.1's last layers run only the rows a boundary reads
+// (QwenTarget::boundaryRows, 2541 before each), so each checkpoint costs them.
 inline constexpr uint32_t kPrefillCheckpointTokens =
-    2 * model::ExecutionLimits::draftContextTokens;
+    8 * model::ExecutionLimits::draftContextTokens;
+// A boundary added while a prefill runs must lie this far past its rows,
+// so that every row the boundary reads is still to come: a draft window, or
+// DeepSeek-V4.1's boundary rows, 2541, in whole pages.
+inline constexpr uint32_t kLateBoundaryTokens = 2560;
+static_assert(kLateBoundaryTokens >= model::ExecutionLimits::draftContextTokens);
 static_assert(kPrefillCheckpointTokens >= model::ExecutionLimits::draftContextTokens &&
                   kPrefillCheckpointTokens % KvCache::pageTokens == 0,
               "a prefill checkpoint interval spans a draft window and whole KV pages");

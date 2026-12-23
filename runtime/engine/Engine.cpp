@@ -1447,7 +1447,7 @@ bool Engine::addStateBoundary(Request &active, uint32_t after, uint32_t tokens,
   // boundary before it, from `after` when the lane's draft state is
   // complete there, or whole past `after` (planDraftContext).
   if (!completeAfter && found == remaining &&
-      tokens - after < model::ExecutionLimits::draftContextTokens)
+      tokens - after < kLateBoundaryTokens)
     return false;
   active.stateBoundaries.insert(found, {tokens, disposable});
   return true;

@@ -2,6 +2,7 @@
 #include "metal/kernels/common/kv_extent.h"
 #include "metal/kernels/common/sgmatrix.h"
 
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_stdlib>
 
 using namespace metal;
@@ -408,6 +409,190 @@ kernel void latent_attention_values_mma_paged(device const float *weights [[buff
                                               uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup float values[kMmaValueKeys * kMmaValues];
   latent_values_mma<PagedKeys>(weights, window, pages, indices, counts, out, p, ring, group, tid, lane, sg, values);
+}
+
+// The passes on the neural accelerator (LATENT_ATTENTION_MATRIX_*) of rows of
+// 64 heads, each one matmul2d of the row's 64 heads by a block of its keys.
+constant constexpr uint kMatrixKeys = LATENT_ATTENTION_MATRIX_KEYS;
+constant constexpr uint kMatrixValues = LATENT_ATTENTION_MATRIX_VALUES;
+constant constexpr uint kMatrixThreads = LATENT_ATTENTION_MATRIX_THREADS;
+constant constexpr uint kMatrixHeads = LATENT_ATTENTION_MAX_HEADS;
+// The latent values a scores step stages of the keys, and the keys a values
+// step stages.
+constant constexpr uint kMatrixChunk = 128;
+constant constexpr uint kMatrixValueKeys = 32;
+
+// The scaled scores of LATENT_ATTENTION_MATRIX_KEYS keys of a row for every
+// head, bf16 products summed in fp32: the queries straight from their buffer,
+// the keys staged a chunk of their values at a time, zeros past the row's
+// count, whose scores are not written.
+template <class Keys>
+inline void latent_scores_matrix(device const bfloat *q, device const bfloat *window,
+                                 typename Keys::Source compressed, device const uint *indices,
+                                 device const uint *counts, device float *scores, constant LatentAttentionParams &p,
+                                 device const bfloat *ring, uint2 group, uint tid, threadgroup bfloat *keys) {
+  using namespace mpp::tensor_ops;
+  constexpr ushort M = kMatrixHeads, N = kMatrixKeys, C = kMatrixChunk;
+  constexpr uint perKey = kMatrixChunk / 8;
+  const uint row = group.x, first = group.y * N;
+  if (row >= p.rows) return;
+  const uint count = counts[row];
+  if (first >= count) return;
+  device const uint *row_indices = indices + ulong(row) * p.key_stride + first;
+  auto qt = tensor(const_cast<device bfloat *>(q) + ulong(row) * M * kDim, dextents<int, 2>{int(kDim), M},
+                   array<int, 2>{1, int(kDim)});
+  auto kt = tensor(keys, dextents<int, 2>{C, N}, array<int, 2>{1, C});
+  auto k0 = kt.template slice<C, N>(0, 0);
+  auto q0 = qt.template slice<C, M>(0, 0);
+  constexpr auto descriptor =
+      matmul2d_descriptor(M, N, C, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<descriptor, execution_simdgroups<kMatrixThreads / 32>> product;
+  auto sums = product.template get_destination_cooperative_tensor<decltype(q0), decltype(k0), float>();
+#pragma clang loop unroll(full)
+  for (ushort i = 0; i < sums.get_capacity(); ++i)
+    if (sums.is_valid_element(i)) sums[i] = 0.0f;
+  for (uint chunk = 0; chunk < kDim; chunk += C) {
+    for (uint word = tid; word < N * perKey; word += kMatrixThreads) {
+      const uint k = word / perKey;
+      uint4 values = 0;
+      if (first + k < count)
+        values = reinterpret_cast<device const uint4 *>(
+            latent_key<Keys>(window, ring, compressed, p, row_indices[k]) + chunk)[word % perKey];
+      reinterpret_cast<threadgroup uint4 *>(keys)[word] = values;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto qc = qt.template slice<C, M>(int(chunk), 0);
+    product.run(qc, k0, sums);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  device float *row_scores = scores + ulong(row) * M * p.key_stride + first;
+#pragma clang loop unroll(full)
+  for (ushort i = 0; i < sums.get_capacity(); ++i) {
+    if (!sums.is_valid_element(i)) continue;
+    const auto at = sums.get_multidimensional_index(i);
+    if (first + at[0] < count) row_scores[ulong(at[1]) * p.key_stride + at[0]] = sums[i] * p.scale;
+  }
+}
+kernel void latent_attention_scores_matrix(device const bfloat *q [[buffer(0)]],
+                                           device const bfloat *window [[buffer(1)]],
+                                           device const bfloat *compressed [[buffer(2)]],
+                                           device const uint *indices [[buffer(3)]],
+                                           device const uint *counts [[buffer(4)]],
+                                           device float *scores [[buffer(5)]],
+                                           constant LatentAttentionParams &p [[buffer(7)]],
+                                           device const bfloat *ring [[buffer(6)]],
+                                           uint2 group [[threadgroup_position_in_grid]],
+                                           uint tid [[thread_index_in_threadgroup]]) {
+  alignas(16) threadgroup bfloat keys[kMatrixKeys * kMatrixChunk];
+  latent_scores_matrix<PooledKeys>(q, window, compressed, indices, counts, scores, p, ring, group, tid, keys);
+}
+kernel void latent_attention_scores_matrix_paged(device const bfloat *q [[buffer(0)]],
+                                                 device const bfloat *window [[buffer(1)]],
+                                                 device const SplashKvPage *pages [[buffer(2)]],
+                                                 device const uint *indices [[buffer(3)]],
+                                                 device const uint *counts [[buffer(4)]],
+                                                 device float *scores [[buffer(5)]],
+                                                 constant LatentAttentionParams &p [[buffer(7)]],
+                                                 device const bfloat *ring [[buffer(6)]],
+                                                 uint2 group [[threadgroup_position_in_grid]],
+                                                 uint tid [[thread_index_in_threadgroup]]) {
+  alignas(16) threadgroup bfloat keys[kMatrixKeys * kMatrixChunk];
+  latent_scores_matrix<PagedKeys>(q, window, pages, indices, counts, scores, p, ring, group, tid, keys);
+}
+
+// Each head's output of a row over LATENT_ATTENTION_MATRIX_VALUES of its
+// latent values, in fp32: its weights by the keys' values, 32 keys at a time.
+// The accelerator multiplies bf16, so a weight goes in as two, its nearest
+// and what that leaves, 16 bits of it together.
+template <class Keys>
+inline void latent_values_matrix(device const float *weights, device const bfloat *window,
+                                 typename Keys::Source compressed, device const uint *indices,
+                                 device const uint *counts, device float *out, constant LatentAttentionParams &p,
+                                 device const bfloat *ring, uint2 group, uint tid, threadgroup bfloat *values,
+                                 threadgroup bfloat *high, threadgroup bfloat *low) {
+  using namespace mpp::tensor_ops;
+  constexpr ushort M = kMatrixHeads, N = kMatrixValues, B = kMatrixValueKeys;
+  constexpr uint perKey = kMatrixValues / 8, perHead = kMatrixValueKeys / 4;
+  const uint row = group.x, first = group.y * N;
+  if (row >= p.rows) return;
+  const uint count = counts[row];
+  device const uint *row_indices = indices + ulong(row) * p.key_stride;
+  device const float *row_weights = weights + ulong(row) * M * p.key_stride;
+  auto ht = tensor(high, dextents<int, 2>{B, M}, array<int, 2>{1, B});
+  auto lt = tensor(low, dextents<int, 2>{B, M}, array<int, 2>{1, B});
+  auto vt = tensor(values, dextents<int, 2>{N, B}, array<int, 2>{1, N});
+  auto h0 = ht.template slice<B, M>(0, 0);
+  auto l0 = lt.template slice<B, M>(0, 0);
+  auto v0 = vt.template slice<N, B>(0, 0);
+  constexpr auto descriptor =
+      matmul2d_descriptor(M, N, B, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<descriptor, execution_simdgroups<kMatrixThreads / 32>> product;
+  auto sums = product.template get_destination_cooperative_tensor<decltype(h0), decltype(v0), float>();
+#pragma clang loop unroll(full)
+  for (ushort i = 0; i < sums.get_capacity(); ++i)
+    if (sums.is_valid_element(i)) sums[i] = 0.0f;
+  for (uint block = 0; block < count; block += B) {
+    for (uint word = tid; word < B * perKey; word += kMatrixThreads) {
+      const uint k = block + word / perKey;
+      uint4 staged = 0;
+      if (k < count)
+        staged = reinterpret_cast<device const uint4 *>(
+            latent_key<Keys>(window, ring, compressed, p, row_indices[k]) + first)[word % perKey];
+      reinterpret_cast<threadgroup uint4 *>(values)[word] = staged;
+    }
+    for (uint word = tid; word < M * perHead; word += kMatrixThreads) {
+      const uint k = block + (word % perHead) * 4;
+      device const float *head = row_weights + ulong(word / perHead) * p.key_stride;
+      float4 weight = 0.0f;
+      for (uint j = 0; j < 4; ++j)
+        if (k + j < count) weight[j] = head[k + j];
+      const bfloat4 nearest = bfloat4(weight);
+      reinterpret_cast<threadgroup bfloat4 *>(high)[word] = nearest;
+      reinterpret_cast<threadgroup bfloat4 *>(low)[word] = bfloat4(weight - float4(nearest));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    product.run(h0, v0, sums);
+    product.run(l0, v0, sums);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  device float *row_out = out + ulong(row) * M * kDim + first;
+#pragma clang loop unroll(full)
+  for (ushort i = 0; i < sums.get_capacity(); ++i) {
+    if (!sums.is_valid_element(i)) continue;
+    const auto at = sums.get_multidimensional_index(i);
+    row_out[ulong(at[1]) * kDim + at[0]] = sums[i];
+  }
+}
+kernel void latent_attention_values_matrix(device const float *weights [[buffer(0)]],
+                                           device const bfloat *window [[buffer(1)]],
+                                           device const bfloat *compressed [[buffer(2)]],
+                                           device const uint *indices [[buffer(3)]],
+                                           device const uint *counts [[buffer(4)]], device float *out [[buffer(5)]],
+                                           constant LatentAttentionParams &p [[buffer(7)]],
+                                           device const bfloat *ring [[buffer(6)]],
+                                           uint2 group [[threadgroup_position_in_grid]],
+                                           uint tid [[thread_index_in_threadgroup]]) {
+  alignas(16) threadgroup bfloat values[kMatrixValueKeys * kMatrixValues];
+  alignas(16) threadgroup bfloat high[kMatrixHeads * kMatrixValueKeys];
+  alignas(16) threadgroup bfloat low[kMatrixHeads * kMatrixValueKeys];
+  latent_values_matrix<PooledKeys>(weights, window, compressed, indices, counts, out, p, ring, group, tid, values,
+                                   high, low);
+}
+kernel void latent_attention_values_matrix_paged(device const float *weights [[buffer(0)]],
+                                                 device const bfloat *window [[buffer(1)]],
+                                                 device const SplashKvPage *pages [[buffer(2)]],
+                                                 device const uint *indices [[buffer(3)]],
+                                                 device const uint *counts [[buffer(4)]],
+                                                 device float *out [[buffer(5)]],
+                                                 constant LatentAttentionParams &p [[buffer(7)]],
+                                                 device const bfloat *ring [[buffer(6)]],
+                                                 uint2 group [[threadgroup_position_in_grid]],
+                                                 uint tid [[thread_index_in_threadgroup]]) {
+  alignas(16) threadgroup bfloat values[kMatrixValueKeys * kMatrixValues];
+  alignas(16) threadgroup bfloat high[kMatrixHeads * kMatrixValueKeys];
+  alignas(16) threadgroup bfloat low[kMatrixHeads * kMatrixValueKeys];
+  latent_values_matrix<PagedKeys>(weights, window, pages, indices, counts, out, p, ring, group, tid, values, high,
+                                  low);
 }
 
 // Each head's output of a row from the values pass's parts, parts [rows]

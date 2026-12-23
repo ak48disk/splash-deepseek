@@ -1,6 +1,7 @@
 #include "metal/abi/LatentIndex.h"
 #include "metal/kernels/common/kv_extent.h"
 
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_stdlib>
 
 using namespace metal;
@@ -118,6 +119,81 @@ kernel void latent_index_scores_paged(device const bfloat *q [[buffer(0)]], devi
   threadgroup float row_weights[kMaxHeads];
   latent_index_row_scores<PagedIndexKeys>(q, weights, pages, positions, scores, p, group, tid, row_q, row_weights);
 }
+
+// The same scores on the neural accelerator (LATENT_INDEX_MATRIX_*), of rows
+// of 32 heads: a threadgroup multiplies a row's queries, straight from their
+// buffer, by the keys of LATENT_INDEX_MATRIX_GROUPS groups, which lie over
+// several pages and so are staged, a chunk of their values at a time, bf16
+// products summed in fp32.
+constant constexpr uint kMatrixGroups = LATENT_INDEX_MATRIX_GROUPS;
+constant constexpr uint kMatrixThreads = LATENT_INDEX_MATRIX_THREADS;
+constant constexpr uint kMatrixChunk = 64;
+template <class Keys>
+inline void latent_index_matrix_scores(device const bfloat *q, device const float *weights,
+                                       typename Keys::Source keys, device const uint *positions,
+                                       device float *scores, constant LatentIndexParams &p, uint2 group, uint tid,
+                                       threadgroup bfloat *stage, threadgroup float *products) {
+  using namespace mpp::tensor_ops;
+  constexpr ushort M = kMaxHeads, N = kMatrixGroups, D = kDim, C = kMatrixChunk;
+  constexpr uint perKey = kMatrixChunk / 8;
+  const uint row = group.x, first = group.y * N;
+  if (row >= p.rows || first >= p.stride) return;
+  const uint reachable = min(p.groups, (positions[row] + 1) / p.ratio);
+  if (first < reachable) {
+    auto qt = tensor(const_cast<device bfloat *>(q) + ulong(row) * M * kDim, dextents<int, 2>{D, M},
+                     array<int, 2>{1, D});
+    auto kt = tensor(stage, dextents<int, 2>{C, N}, array<int, 2>{1, C});
+    auto pt = tensor(products, dextents<int, 2>{N, M}, array<int, 2>{1, N});
+    auto q0 = qt.template slice<C, M>(0, 0);
+    auto k0 = kt.template slice<C, N>(0, 0);
+    constexpr auto descriptor =
+        matmul2d_descriptor(M, N, C, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<descriptor, execution_simdgroups<kMatrixThreads / 32>> product;
+    auto dots = product.template get_destination_cooperative_tensor<decltype(q0), decltype(k0), float>();
+#pragma clang loop unroll(full)
+    for (ushort i = 0; i < dots.get_capacity(); ++i)
+      if (dots.is_valid_element(i)) dots[i] = 0.0f;
+    for (uint chunk = 0; chunk < kDim; chunk += C) {
+      for (uint word = tid; word < N * perKey; word += kMatrixThreads) {
+        const uint g = first + word / perKey;
+        uint4 values = 0;
+        if (g < reachable)
+          values = reinterpret_cast<device const uint4 *>(Keys::at(keys, p, g) + chunk)[word % perKey];
+        reinterpret_cast<threadgroup uint4 *>(stage)[word] = values;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      auto qc = qt.template slice<C, M>(int(chunk), 0);
+      product.run(qc, k0, dots);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    dots.store(pt.template slice<N, M>(0, 0));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  // Four groups a thread, of the threadgroup's first threads.
+  for (uint part = tid; part < N / 4; part += kMatrixThreads) {
+    const uint4 g = first + part * 4 + uint4(0, 1, 2, 3);
+    float4 sum = 0.0f;
+    if (g.x < reachable)
+      for (uint h = 0; h < M; ++h)
+        sum += max(reinterpret_cast<threadgroup const float4 *>(products + h * N)[part], 0.0f) *
+               (weights[ulong(row) * M + h] * p.weight_scale);
+    for (uint j = 0; j < 4; ++j)
+      if (g[j] < p.stride)
+        scores[ulong(row) * p.stride + g[j]] = g[j] < reachable ? sum[j] : -numeric_limits<float>::infinity();
+  }
+}
+#define LATENT_INDEX_MATRIX_ENTRY(Name, Keys, Source)                                                            \
+  kernel void Name(device const bfloat *q [[buffer(0)]], device const float *weights [[buffer(1)]],             \
+                   Source keys [[buffer(2)]], device const uint *positions [[buffer(3)]],                        \
+                   device float *scores [[buffer(4)]], constant LatentIndexParams &p [[buffer(5)]],             \
+                   uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {     \
+    alignas(16) threadgroup bfloat stage[kMatrixGroups * kMatrixChunk];                                          \
+    alignas(16) threadgroup float products[kMaxHeads * kMatrixGroups];                                           \
+    latent_index_matrix_scores<Keys>(q, weights, keys, positions, scores, p, group, tid, stage, products);       \
+  }
+LATENT_INDEX_MATRIX_ENTRY(latent_index_scores_matrix, PooledIndexKeys, device const bfloat *)
+LATENT_INDEX_MATRIX_ENTRY(latent_index_scores_matrix_paged, PagedIndexKeys, device const SplashKvPage *)
+#undef LATENT_INDEX_MATRIX_ENTRY
 
 // A KV source's compressed groups into a sequence's pages (LatentStoreParams):
 // a threadgroup per group, each thread four values of its latent and one of

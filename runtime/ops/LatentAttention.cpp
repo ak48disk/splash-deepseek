@@ -64,16 +64,18 @@ void LatentAttention::addKeys(metal::CommandGraph &graph, metal::MetalBuffer pos
 void LatentAttention::add(metal::CommandGraph &graph, metal::MetalBuffer q, metal::MetalBuffer window,
                           metal::MetalBuffer compressed, metal::MetalBuffer indices, metal::MetalBuffer counts,
                           metal::MetalBuffer sinks, metal::MetalBuffer scores, metal::MetalBuffer parts,
-                          metal::MetalBuffer out, uint32_t heads, uint32_t keyStride, float scale, uint32_t rows) {
+                          metal::MetalBuffer out, uint32_t heads, uint32_t keyStride, float scale, uint32_t rows,
+                          bool matrix) {
   add(graph, std::move(q), WindowLatents{.step = std::move(window), .ring = {}, .ringSlots = 0},
       CompressedKeys{.pool = std::move(compressed), .pageTable = {}, .kv = {}}, std::move(indices), std::move(counts),
-      std::move(sinks), std::move(scores), std::move(parts), std::move(out), heads, keyStride, scale, rows);
+      std::move(sinks), std::move(scores), std::move(parts), std::move(out), heads, keyStride, scale, rows, matrix);
 }
 
 void LatentAttention::add(metal::CommandGraph &graph, metal::MetalBuffer q, const WindowLatents &window,
                           const CompressedKeys &compressed, metal::MetalBuffer indices, metal::MetalBuffer counts,
                           metal::MetalBuffer sinks, metal::MetalBuffer scores, metal::MetalBuffer parts,
-                          metal::MetalBuffer out, uint32_t heads, uint32_t keyStride, float scale, uint32_t rows) {
+                          metal::MetalBuffer out, uint32_t heads, uint32_t keyStride, float scale, uint32_t rows,
+                          bool matrix) {
   if (!rows || !heads || heads > LATENT_ATTENTION_MAX_HEADS || !keyStride || !window.step ||
       (window.ringSlots && !window.ring) || !compressed.pool == !compressed.pageTable)
     throw std::invalid_argument("invalid latent attention shape");
@@ -91,6 +93,24 @@ void LatentAttention::add(metal::CommandGraph &graph, metal::MetalBuffer q, cons
   // Without a ring the step's latents stand in its binding, unread.
   const metal::MetalBuffer ring = window.ringSlots ? window.ring : window.step;
   const metal::MetalBuffer keys = paged ? compressed.pageTable : compressed.pool;
+  if (matrix && heads == LATENT_ATTENTION_MAX_HEADS) {
+    graph.add(paged ? "latent_attention_scores_matrix_paged" : "latent_attention_scores_matrix",
+              {std::move(q), window.step, keys, indices, counts, scores, ring}, params,
+              {rows, (keyStride + LATENT_ATTENTION_MATRIX_KEYS - 1) / LATENT_ATTENTION_MATRIX_KEYS, 1},
+              {LATENT_ATTENTION_MATRIX_THREADS, 1, 1});
+    graph.add("latent_attention_softmax", {scores, counts, std::move(sinks)}, params, {rows, heads, 1}, {32, 1, 1});
+    // The accelerator's values threadgroups are too few for a decode's rows to
+    // fill the GPU: 8 rows of 640 keys take 79 us on an M5 Ultra, in simdgroup
+    // matrices 49 and in parts 231; 256 rows 289 us and 493.
+    const bool many = rows > LATENT_ATTENTION_MAX_SPLITS;
+    const uint32_t values = many ? LATENT_ATTENTION_MATRIX_VALUES : LATENT_ATTENTION_MMA_VALUES;
+    graph.add(many ? (paged ? "latent_attention_values_matrix_paged" : "latent_attention_values_matrix")
+                   : (paged ? "latent_attention_values_mma_paged" : "latent_attention_values_mma"),
+              {std::move(scores), window.step, keys, std::move(indices), std::move(counts), std::move(out), ring},
+              params, {rows, LATENT_ATTENTION_DIM / values, 1},
+              {many ? LATENT_ATTENTION_MATRIX_THREADS : LATENT_ATTENTION_MMA_THREADS, 1, 1});
+    return;
+  }
   // A step of many rows multiplies each row's heads in simdgroup matrices; a
   // decode's few rows take their keys in parts instead (splits).
   if (rows > LATENT_ATTENTION_MAX_SPLITS) {

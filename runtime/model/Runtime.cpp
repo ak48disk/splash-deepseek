@@ -53,6 +53,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -1572,6 +1573,26 @@ struct Runtime::Impl {
         static_cast<uint32_t>(next));
   }
 
+  // The rows [begin, end) of `item` that a boundary of the request's draft
+  // context plan (a state it caches, or its replay's end) reads through the
+  // target's last layers, which read `reach` rows before it
+  // (QwenTarget::boundaryRows); (0, 0) where none does. A replay's rows start
+  // from a state that holds what the rows before them left.
+  static std::pair<uint32_t, uint32_t> boundaryTail(const Request &entry, const ModelBatchItem &item, uint32_t reach) {
+    const uint64_t first = item.logicalPosition, last = first + item.tokenCount;
+    uint64_t begin = last, end = first;
+    for (const DraftBoundaryPlan &point : entry.draftContextPlan->boundaries) {
+      const uint64_t boundary = point.boundary;
+      const uint64_t from = std::max(first, boundary - std::min<uint64_t>(boundary, reach));
+      const uint64_t to = std::min(last, boundary);
+      if (from >= to) continue;
+      begin = std::min(begin, from);
+      end = std::max(end, to);
+    }
+    if (begin >= end) return {0, 0};
+    return {static_cast<uint32_t>(begin - first), static_cast<uint32_t>(end - first)};
+  }
+
   // The rows of a dispatch's draft capture spans (a DispatchDraftCapturePlan,
   // or a prefill group's, which runs several dispatches' worth).
   template <class Spans> static uint32_t captureRows(const Spans &captures) {
@@ -2645,6 +2666,8 @@ struct Runtime::Impl {
         destination.auxiliaryIn = in.auxiliary;
         destination.auxiliaryOut = out.auxiliary;
         destination.imageRows = imageRows;
+        if (const uint32_t reach = targetModel->boundaryRows())
+          std::tie(destination.tailBegin, destination.tailEnd) = boundaryTail(*sequence.entry, part, reach);
         // A state at the part's end takes the codes of the state the part
         // writes, and the convolution rows and auxiliary state of the cell
         // it writes them to (above, or sealStates).
