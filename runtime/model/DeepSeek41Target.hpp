@@ -82,6 +82,7 @@ public:
   // the windows of the layers below it. SPLASH_DEEPSEEK_CED=0 in the
   // environment runs every row through every layer.
   [[nodiscard]] uint32_t boundaryRows() const noexcept override;
+  [[nodiscard]] std::span<const uint32_t> boundaryReaches() const noexcept override { return reaches_; }
 
   // The step scratch a target of `layout` keeps, whose prefill commands run
   // up to `prefillChunks` chunks and whose Engram rows stage rows of
@@ -113,7 +114,7 @@ private:
                     const metal::MetalBuffer &normalized, const metal::MetalBuffer &previousMixes,
                     std::span<const SplashKvLayer> kvLayers, bool sourced, SublayerSteps steps) const;
   [[nodiscard]] std::optional<Part> tailPart(const QwenTargetPrefillChunk &chunk, uint32_t index,
-                                             std::span<const Rows> sequences) const;
+                                             std::span<const Rows> sequences, uint32_t layer) const;
   void addLayers(metal::CommandGraph &graph, std::span<const QwenTargetPrefillChunk> chunks,
                  std::span<const Part> parts, QwenPrefillLayers layers,
                  std::span<const SplashKvLayer> kvLayers) const;
@@ -163,6 +164,7 @@ private:
   // The last KV source's layer, where a prefill may leave the rows no
   // boundary reads; the layers' count where the layout has none.
   uint32_t tailLayer_ = 0;
+  std::vector<uint32_t> reaches_; // boundaryReaches
   // Whether attention and indexers multiply on the neural accelerator.
   bool matrix_ = false;
   // The RoPE inverse frequencies of the uncompressed layers and, YaRN's, of

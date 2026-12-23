@@ -913,7 +913,10 @@ struct Runtime::Impl {
     if (value.verifyRows == VerifyRows::Auto) {
       // DSpark's confidences are its own: its lanes' models start from its
       // prior.
-      verifyBudget.emplace(model.draft.layout.dspark() ? VerifyBudget::kDSparkPrior : VerifyBudget::kPrior);
+      if (model.draft.layout.dspark())
+        verifyBudget.emplace(VerifyBudget::kDSparkPrior, VerifyBudget::kDSparkSampledPrior);
+      else
+        verifyBudget.emplace(VerifyBudget::kPrior);
       // DeepSeek-V4.1-Flash's rows cost their experts' reads, in memory as
       // from a store (CostLine). SPLASH_DEEPSEEK_FLOOR=0 in the environment
       // prices its resident steps by the start's table.
@@ -2676,6 +2679,8 @@ struct Runtime::Impl {
         destination.imageRows = imageRows;
         if (const uint32_t reach = targetModel->boundaryRows())
           std::tie(destination.tailBegin, destination.tailEnd) = boundaryTail(*sequence.entry, part, reach);
+        for (const uint32_t reach : targetModel->boundaryReaches())
+          destination.tails.push_back(boundaryTail(*sequence.entry, part, reach));
         // A state at the part's end takes the codes of the state the part
         // writes, and the convolution rows and auxiliary state of the cell
         // it writes them to (above, or sealStates).

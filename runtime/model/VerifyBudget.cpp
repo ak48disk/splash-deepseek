@@ -136,7 +136,7 @@ void VerifyBudget::observe(std::span<const Lane> lanes) {
   if (++cycles_ % kRefitCycles == 0)
     for (const bool samples : {false, true})
       if (!labels_[samples].empty())
-        acceptance_[samples] = fit(labels(samples), acceptance_[samples], prior_);
+        acceptance_[samples] = fit(labels(samples), acceptance_[samples], priors_[samples]);
 }
 
 std::vector<VerifyBudget::Label> VerifyBudget::labels(bool samples) const {

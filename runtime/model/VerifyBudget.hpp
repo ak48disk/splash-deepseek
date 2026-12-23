@@ -56,9 +56,16 @@ public:
   // M4 Pro (prose, chat and arithmetic), its five proposals' positions;
   // the two past its block keep kPrior's, which no label reaches.
   static constexpr Acceptance kDSparkPrior{0.82F, {0.0F, 0.29F, 0.4F, 0.2F, -0.16F, -0.85F, -0.45F}};
+  // Its sampled lanes', whose drafts are drawn (dspark_markov_step) and
+  // accepted by the verify rows' rejection sampling: the fit of the last 4096
+  // labels of an agent's run at temperature 1.0 and top-p 0.95.
+  static constexpr Acceptance kDSparkSampledPrior{0.95F, {0.0F, 0.06F, 0.12F, 0.2F, 0.19F, -0.85F, -0.45F}};
 
-  // Cycles whose acceptance model starts from `prior`, and is held to it.
-  explicit VerifyBudget(const Acceptance &prior = kPrior) : prior_(prior), acceptance_{prior, prior} {}
+  // Cycles whose acceptance models, the greedy lanes' and the sampled ones',
+  // start from `prior` and `sampled`, and are held to them.
+  explicit VerifyBudget(const Acceptance &prior = kPrior) : VerifyBudget(prior, prior) {}
+  VerifyBudget(const Acceptance &prior, const Acceptance &sampled)
+      : priors_{prior, sampled}, acceptance_{prior, sampled} {}
 
   // A label: a draft row at proposal position `position` (its depth less
   // one), whose draft probability had logit `feature`, under a parent its
@@ -123,8 +130,8 @@ public:
                                                       uint32_t depth);
 
 private:
-  Acceptance prior_ = kPrior;
   // The greedy lanes', then the sampled ones'.
+  std::array<Acceptance, 2> priors_{kPrior, kPrior};
   std::array<Acceptance, 2> acceptance_{kPrior, kPrior};
   std::array<std::vector<Label>, 2> labels_;
   std::array<size_t, 2> next_{};

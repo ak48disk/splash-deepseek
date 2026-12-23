@@ -228,11 +228,11 @@ constant constexpr uint kMmaHeads = LATENT_ATTENTION_MAX_HEADS;
 // The latent values a scores step stages of the queries and the keys.
 constant constexpr uint kMmaChunk = 64;
 // The keys a values step stages.
-constant constexpr uint kMmaValueKeys = 32;
-// A pass's threads each stage half a head's and half a key's chunk, or a
-// quarter of a key's values; its simdgroups each take 16 heads.
+constant constexpr uint kMmaValueKeys = 64;
+// A pass's threads each stage half a head's and half a key's chunk, or half a
+// key's values; its simdgroups each take 16 heads.
 static_assert(LATENT_ATTENTION_MMA_THREADS == 2 * kMmaHeads && LATENT_ATTENTION_MMA_THREADS == 2 * kMmaKeys &&
-                  LATENT_ATTENTION_MMA_THREADS == 4 * kMmaValueKeys &&
+                  LATENT_ATTENTION_MMA_THREADS == 2 * kMmaValueKeys && kMmaValues == 32 &&
                   LATENT_ATTENTION_MMA_THREADS / 32 * 16 == kMmaHeads,
               "the matrix passes' staging takes LATENT_ATTENTION_MMA_THREADS threads");
 
@@ -331,7 +331,7 @@ kernel void latent_attention_scores_mma_paged(device const bfloat *q [[buffer(0)
 
 // Each head's output of a row over LATENT_ATTENTION_MMA_VALUES of its latent
 // values, in fp32: its weights [heads][keys] (the softmax of its scores) by
-// the keys' values, 32 keys at a time staged as fp32 [keys][values]; simdgroup
+// the keys' values, 64 keys at a time staged as fp32 [keys][values]; simdgroup
 // sg the heads 16 sg to 16 sg + 15 against every value of the block. Weights
 // past the row's count read as zeros, and their keys stage zeros.
 template <class Keys>
@@ -344,8 +344,8 @@ inline void latent_values_mma(device const float *weights, device const bfloat *
   const uint count = counts[row];
   device const uint *row_indices = indices + ulong(row) * p.key_stride;
   device const float *row_weights = weights + ulong(row) * p.heads * p.key_stride;
-  // The thread's share of the staging: key tid / 4's 16 values of the block.
-  const uint stage = tid / 4, part = (tid % 4) * 16;
+  // The thread's share of the staging: 16 of key tid / 2's values of the block.
+  const uint stage = tid / 2, part = (tid % 2) * 16;
   const sgmatrix::Lane m = sgmatrix::lane_map(lane);
   float2 acc[2][kMmaValues / 8];
   for (uint a = 0; a < 2; ++a)

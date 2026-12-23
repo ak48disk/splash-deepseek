@@ -4,9 +4,10 @@
 // model/DSparkDraft.cpp): each lane's block of blockSize rows drafts a token
 // a row, its Markov head's chain from the lane's anchor: the token of row r
 // is the argmax of the row's logits plus the bias the Markov head projects
-// from the embedding of the token before it, and its confidence the sigmoid
-// of the confidence head's dot with the row's pre-sum of the streams and that
-// embedding. The chain is the lane's tree (dspark_tree).
+// from the embedding of the token before it, or a sampled lane's draw from
+// them (DSparkStepParams), and its confidence the sigmoid of the confidence
+// head's dot with the row's pre-sum of the streams and that embedding. The
+// chain is the lane's tree (dspark_tree).
 #include "metal/abi/ExecutionGeometry.h"
 
 #ifdef __METAL_VERSION__
@@ -25,6 +26,20 @@
 // lane's token before the step's; the confidence head's weights, fp32
 // [hidden + rank]. Its proposal and confidence go to place `position` of the
 // lane's SPLASH_DRAFT_PROPOSAL_TOKENS.
+// A greedy lane (temperature[l] 0) proposes the argmax. A sampled one draws
+// from q_T, the softmax at its temperature T of its 16 largest sums, by the
+// largest log q_T + G, G a Gumbel of the lane's noise[l] (a 64-bit seed, low
+// word first), the position and the token; and it writes what the verify
+// row's rejection sampling tests, in the selector's buffers
+// (ops::DraftSelectorBuffers): the 16 as the position's candidates, the
+// likeliest first, their q_T as the next position's of the lane's tree row
+// `position`, and the draw as that row's one child. The target then keeps the
+// proposal with probability 1 - TV(p, q_T), the most any coupling does and
+// what DSpark's confidence head was trained to predict, where the argmax is
+// kept only as often as the target draws it: on an agent's sampled cycles at
+// temperature 1, 0.62 of the first proposals. A row is laid out by its
+// confidence, which reads the token before it and never its own, so the
+// selection stays a draw from p.
 struct DSparkStepParams {
   uint32_t lanes;
   uint32_t vocabulary;
@@ -33,9 +48,12 @@ struct DSparkStepParams {
   uint32_t block;
   uint32_t position;
   uint32_t lane_rows;
+  float temperature[SPLASH_MAXIMUM_BATCH_WIDTH];
+  uint32_t noise[SPLASH_MAXIMUM_BATCH_WIDTH][2];
 };
 
-static_assert(sizeof(DSparkStepParams) == 28, "DSpark step parameters are 28 bytes on both sides");
+static_assert(sizeof(DSparkStepParams) == 28 + 12 * SPLASH_MAXIMUM_BATCH_WIDTH,
+              "DSpark step parameters are the same size on both sides");
 
 // Each lane's tree of a decode cycle (dspark_tree), in the selector's tree
 // buffers (ops::DraftSelectorBuffers: from row l * SPLASH_TARGET_VERIFY_ROWS,
@@ -49,10 +67,11 @@ static_assert(sizeof(DSparkStepParams) == 28, "DSpark step parameters are 28 byt
 // proposals, each of draft probability its confidence q and a chance
 // sigmoid(slope[l] * logit(q) + intercept[l][p]) at proposal position p,
 // estimated at the product of the chances along its path, as the lane's
-// acceptance model estimates a draft row's (DraftTreeParams). A row draws no
-// children: its tokens are deterministic, so a sampled lane's verify row
-// draws from the target's distribution alone, and acceptance follows the
-// row's child where its token is that draw.
+// acceptance model estimates a draft row's (DraftTreeParams). A sampled
+// lane's row before a proposal keeps the draw its step wrote
+// (DSparkStepParams). Every other row draws no child: its next token is
+// deterministic, so a verify row there draws from the target's distribution
+// alone, and acceptance follows the row's child where its token is that draw.
 struct DSparkTreeParams {
   uint32_t lanes;
   uint32_t block;

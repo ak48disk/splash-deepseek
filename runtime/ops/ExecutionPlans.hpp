@@ -127,8 +127,12 @@ public:
   [[nodiscard]] uint32_t hyperNormGroupRows(uint32_t rows) const;
   // The plan of `rows` rows of `step`'s work through a MoE target's blocks,
   // whose routers are in `routerFormat` (moeRouterFormat).
+  // The plan of `rows` rows, on the kernels a step of `chosenFor` rows takes
+  // (0: its own), so that a layer of fewer rows than those around it computes
+  // what it would among theirs, but for the rounding of an expert's few routes
+  // (the column tile, moe_gguf_expert_tile.h).
   [[nodiscard]] MoePlan moe(MoeShape shape, uint32_t routerFormat, uint32_t rows,
-                            StepKind step) const;
+                            StepKind step, uint32_t chosenFor = 0) const;
 
   // The attention workspace that holds any one sequence's partials, a
   // prompt chunk's; and a decode lane's, the most split slots a lane of up to

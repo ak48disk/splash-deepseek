@@ -36,7 +36,7 @@
 // matrices.
 #define LATENT_ATTENTION_MMA_THREADS 128u
 #define LATENT_ATTENTION_MMA_KEYS 64u
-#define LATENT_ATTENTION_MMA_VALUES 64u
+#define LATENT_ATTENTION_MMA_VALUES 32u
 // The passes on the neural accelerator (Apple10 on), of rows of
 // LATENT_ATTENTION_MAX_HEADS heads: a scores threadgroup takes
 // LATENT_ATTENTION_MATRIX_KEYS keys of a row, a values threadgroup

@@ -14,8 +14,10 @@ namespace splash::ops {
 // [rows][MHC_STREAMS][hidden], [rows][MHC_MIXES]), that token's Markov
 // embedding (bf16 [lanes][rank]) and the confidence head (fp32 [hidden +
 // rank]). Its outputs: the proposals and their confidences (uint32 and fp32
-// [lanes][SPLASH_DRAFT_PROPOSAL_TOKENS]), and each lane's token before the
-// step's (uint32 [lanes]), which becomes the step's.
+// [lanes][SPLASH_DRAFT_PROPOSAL_TOKENS]), each lane's token before the
+// step's (uint32 [lanes]), which becomes the step's, and what a sampled lane
+// drew it from (ops::DraftSelectorBuffers' candidates, treeNext and
+// treeDraws).
 struct DSparkStepBuffers final {
   metal::MetalBuffer logits;
   metal::MetalBuffer bias;
@@ -26,6 +28,9 @@ struct DSparkStepBuffers final {
   metal::MetalBuffer proposedTokens;
   metal::MetalBuffer confidence;
   metal::MetalBuffer previous;
+  metal::MetalBuffer candidates;
+  metal::MetalBuffer treeNext;
+  metal::MetalBuffer treeDraws;
 };
 
 // A cycle's trees (DSparkTreeParams): the lanes' proposals and confidences

@@ -22,6 +22,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -329,6 +330,9 @@ struct QwenTargetPrefillSequence final {
   // target has such layers, none (0, 0) where no boundary reads any.
   uint32_t tailBegin = 0;
   uint32_t tailEnd = UINT32_MAX;
+  // The same of each of those layers, in order (QwenTarget::boundaryReaches),
+  // the first's (tailBegin, tailEnd); empty where they read the same rows.
+  std::vector<std::pair<uint32_t, uint32_t>> tails;
 };
 
 struct QwenTargetPrefillBuffers final {
@@ -632,6 +636,10 @@ public:
   // over them alone (QwenTargetPrefillSequence::tailBegin); 0 where every
   // layer runs every row.
   [[nodiscard]] virtual uint32_t boundaryRows() const noexcept { return 0; }
+  // The rows before a boundary that each of those layers reads, in order,
+  // where they differ: the first reads boundaryRows, and each later one no
+  // more than the layer before it. Empty where they are the same.
+  [[nodiscard]] virtual std::span<const uint32_t> boundaryReaches() const noexcept { return {}; }
   // After a verify's acceptance in a step of `step`, the state after its
   // first `rows` rows of one lane, which the lane's next step would hold had
   // the lane retained exactly those, as a cached state stores it: the GDN

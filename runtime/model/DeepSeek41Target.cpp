@@ -36,18 +36,24 @@ const metal::MetalBuffer &onlyPageTable(const QwenTargetPrefillSequence &sequenc
 // The most rows of a lane of a decode step, a verify block, and the lanes.
 constexpr uint32_t kVerifyRows = ExecutionLimits::targetVerifyRows;
 constexpr uint32_t kLanes = ExecutionLimits::maximumBatchWidth;
-// The rows of a tile of a prefill chunk's layers' work: whole tiles of the
-// prefill projections (Linear::ggufBaseline), so that a tile's projections
+// The rows a part of a prefill chunk starts at a multiple of: whole tiles of
+// the prefill projections (Linear::ggufBaseline), so that a part's projections
 // read and write inside the chunk's buffers.
-constexpr uint32_t kLayerTile = 256;
-static_assert(kPrefillRows % kLayerTile == 0, "a prefill chunk is whole tiles");
+constexpr uint32_t kPartTile = 256;
+static_assert(kPrefillRows % kPartTile == 0, "a prefill chunk is whole tiles");
+// The rows of a tile of a prefill chunk's layers' work, whose passes run one
+// after another: a chunk's, so that each is a grid that fills the GPU. On a
+// 64-core M5 Ultra prompts of 4,700, 41,000 and 125,300 tokens took 2.84, 20.2
+// and 63.6 s in tiles of 256 rows, 2.46 and 17.3 s of 512, 2.25, 16.0 and
+// 50.9 s of 1024, and 2.21, 15.7 and 50.1 s of 2048, in int8 activations; in
+// bf16 2.14, 15.3 and 48.9 s of 2048.
+constexpr uint32_t kLayerTile = kPrefillRows;
 // The rows of a prefill's indexer layer between host steps. Metal fails a
 // wait still unmet 5 s after its queue reached it (MetalBackend.hpp), and an
 // indexer's scores of every group grow with the context: at 60K tokens a
 // layer's attention of a command's 8192 rows took 2.5 s on an M4 Pro, and
-// past 5 s while it was hot. Two tiles take a sixteenth of that, and a
-// command's 16 steps a layer keep its buffers within the queue's.
-constexpr uint32_t kIndexerStepRows = 2 * kLayerTile;
+// past 5 s while it was hot. A tile takes a quarter of that at most.
+constexpr uint32_t kIndexerStepRows = kLayerTile;
 static_assert(kPrefillRows % kIndexerStepRows == 0, "a prefill chunk is whole indexer steps");
 constexpr uint32_t kLatent = LATENT_ATTENTION_DIM;
 
@@ -113,6 +119,9 @@ struct DeepSeek41Target::Part {
   std::vector<Rows> sequences;
   // What `sequences` reads of the states its rows capture.
   std::vector<std::vector<QwenTargetStateCapture>> captures;
+  // The rows its experts' kernels are chosen for (ExecutionPlans::moe): those
+  // the first of the last layers runs, whatever fewer this one does.
+  uint32_t chosenFor = 0;
 };
 
 namespace {
@@ -253,6 +262,18 @@ DeepSeek41Target::DeepSeek41Target(const DeepSeek41Weights &weights, const QwenT
   if (!sources_.empty() && ratioOf(static_cast<uint32_t>(sources_.size() - 1)) == 1 &&
       !(d_.engramLayers >> sources_.back()) && !(setting && std::string_view(setting) == "0"))
     tailLayer_ = sources_.back();
+  // Of the rows before a boundary, a layer reads the last window, whose
+  // latents the boundary's state holds, and a window less its own row for
+  // each layer above it: 2541 rows at the first of 20 layers, 128 at the
+  // last, 1335 a layer in the mean. The logits are those of the first's rows
+  // at every layer to the bit with every expert on the staged tile
+  // (kMoeStagedOnly); an expert's one or two routes of a chunk, more often its
+  // only ones among fewer rows, round otherwise on the column tile.
+  // SPLASH_DEEPSEEK_TAILS=0 in the environment runs every one of them over
+  // the first's rows.
+  const char *tails = std::getenv("SPLASH_DEEPSEEK_TAILS");
+  for (uint32_t index = tailLayer_; index < layout.layers && !(tails && std::string_view(tails) == "0"); ++index)
+    reaches_.push_back((layout.layers - index) * (layout.slidingWindow - 1) + 1);
   const char *matrix = std::getenv("SPLASH_DEEPSEEK_MATRIX");
   matrix_ = backend_.capabilities().appleGpuFamily >= 10 && !(matrix && std::string_view(matrix) == "0");
   const auto allocate = [&](uint64_t &total) {
@@ -342,6 +363,8 @@ void DeepSeek41Target::addEngram(metal::CommandGraph &graph, const Scratch &s, c
   const ops::EmbeddingWeights stagedRows{staged, d_.engramHeadDimension,
                                          ops::StoredRows(s.engramStaging, weights_.engramFormat)};
   const uint32_t tile = decode ? rows : kLayerTile;
+  // A decode step's rows are staged from here on (addVerifyInput).
+  if (decode) graph.joinHost();
   for (uint32_t begin = 0; begin < rows; begin += tile) {
     const uint32_t n = std::min(tile, rows - begin);
     ops::Embedding::add(graph, rowsOf<uint32_t>(s.engramSlots, table * rows + begin, n, perToken), stagedRows,
@@ -561,7 +584,7 @@ void DeepSeek41Target::addAttention(metal::CommandGraph &graph, const Scratch &s
     project(graph, s.joined, layer.outputB, decode ? s.branch : fromRow(s.branch, begin, hidden, 2), n, linear);
     // A prefill's indexer layer waits for the host after each
     // kIndexerStepRows of a chunk's rows: the work before a wait is a
-    // sixteenth of a command's.
+    // chunk's at most.
     if (!decode && layer.indexer && (begin + n) % kIndexerStepRows == 0) graph.host([] {});
   }
   if (!decode)
@@ -591,24 +614,28 @@ void DeepSeek41Target::addStreamCapture(metal::CommandGraph &graph, const metal:
                                               width, slot * weights_.layout.hiddenSize, mhc_, rows);
 }
 
-// The rows of a chunk the layers from the last KV source on run: from the
-// first of its sequences' rows a boundary reads, at a whole tile, through the
-// last, with the rows of other sequences between them; none where no boundary
-// reads any. A part that starts inside a sequence reads for the window before
+// The rows of a chunk that `layer`, of those from the last KV source on,
+// runs: from the first of its sequences' rows a boundary reads through it
+// (QwenTargetPrefillSequence::tails), at a whole tile, through the last, with
+// the rows of other sequences between them; none where no boundary reads any.
+// A part that starts inside a sequence reads for the window before
 // it whatever the ring it starts from holds; no boundary reads the rows that
 // touches (boundaryRows), but for a part that starts at the sequence's first
 // row, whose ring the rows before it left (Runtime's boundaryTail).
 std::optional<DeepSeek41Target::Part> DeepSeek41Target::tailPart(const QwenTargetPrefillChunk &chunk, uint32_t index,
-                                                                 std::span<const Rows> sequences) const {
+                                                                 std::span<const Rows> sequences,
+                                                                 uint32_t layer) const {
   uint32_t first = chunk.rows, end = 0;
   for (const QwenTargetPrefillSequence &sequence : chunk.sequences) {
-    const uint32_t to = std::min(sequence.tailEnd, sequence.rows);
-    if (sequence.tailBegin >= to) continue;
-    first = std::min(first, sequence.rowBegin + sequence.tailBegin);
+    const auto [tailBegin, tailEnd] =
+        sequence.tails.empty() ? std::pair{sequence.tailBegin, sequence.tailEnd} : sequence.tails.at(layer - tailLayer_);
+    const uint32_t to = std::min(tailEnd, sequence.rows);
+    if (tailBegin >= to) continue;
+    first = std::min(first, sequence.rowBegin + tailBegin);
     end = std::max(end, sequence.rowBegin + to);
   }
   if (first >= end) return std::nullopt;
-  first = first / kLayerTile * kLayerTile;
+  first = first / kPartTile * kPartTile;
   Part part{index, first, end - first, prefill_[index], {}, {}};
   Scratch &s = part.scratch;
   s.streams = fromRow(s.streams, first, MHC_STREAMS * weights_.layout.hiddenSize, sizeof(float));
@@ -651,7 +678,8 @@ void DeepSeek41Target::addLayers(metal::CommandGraph &graph, std::span<const Qwe
   std::vector<ops::MoePlan> plans;
   std::vector<ops::MoeBuffers> ffn;
   for (const Part &part : parts) {
-    plans.push_back(operators_.moe(moeShape_, geometry_.moeRouterFormat, part.rows, ops::StepKind::Prefill));
+    plans.push_back(operators_.moe(moeShape_, geometry_.moeRouterFormat, part.rows, ops::StepKind::Prefill,
+                                   part.chosenFor));
     const QwenTargetPrefillBuffers &buffers = chunks[part.chunk].buffers;
     ffn.push_back(
         {.input = buffers.normalized, .residual = zeros_, .output = part.scratch.ffnOut, .scratch = buffers.moe});
@@ -789,14 +817,10 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addPrefill(metal::CommandGraph
   }
   if (begins) readAhead(chunks);
   // The layers before the last KV source's run every row, those from it on
-  // the rows a boundary reads (QwenTargetPrefillSequence::tailBegin).
-  std::vector<Part> all, tail;
+  // the rows a boundary reads through each (QwenTargetPrefillSequence::tails).
+  std::vector<Part> all;
   all.reserve(chunks.size());
-  tail.reserve(chunks.size()); // a part's rows point into its captures, which a move keeps
-  for (uint32_t c = 0; c < chunks.size(); ++c) {
-    all.push_back({c, 0, chunks[c].rows, prefill_[c], sequences[c], {}});
-    if (auto part = tailPart(chunks[c], c, sequences[c])) tail.push_back(std::move(*part));
-  }
+  for (uint32_t c = 0; c < chunks.size(); ++c) all.push_back({c, 0, chunks[c].rows, prefill_[c], sequences[c], {}});
   if (layers.first < std::min(layers.end, tailLayer_))
     addLayers(graph, chunks, all, {layers.first, std::min(layers.end, tailLayer_)}, kvLayers);
   if (layers.first <= tailLayer_ && tailLayer_ < layers.end) {
@@ -811,8 +835,16 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addPrefill(metal::CommandGraph
         addSourceGroups(graph, prefill_[c], tailLayer_, sequence, normalized, kvLayers);
     }
   }
-  if (tailLayer_ < layers.end)
-    addLayers(graph, chunks, tail, {std::max(layers.first, tailLayer_), layers.end}, kvLayers);
+  for (uint32_t index = std::max(layers.first, tailLayer_); index < layers.end; ++index) {
+    std::vector<Part> tail;
+    tail.reserve(chunks.size()); // a part's rows point into its captures, which a move keeps
+    for (uint32_t c = 0; c < chunks.size(); ++c)
+      if (auto part = tailPart(chunks[c], c, sequences[c], index)) {
+        part->chosenFor = tailPart(chunks[c], c, sequences[c], tailLayer_)->rows;
+        tail.push_back(std::move(*part));
+      }
+    addLayers(graph, chunks, tail, {index, index + 1}, kvLayers);
+  }
   std::vector<metal::MetalBuffer> outputs;
   if (layers.end != layout.layers) return outputs;
   for (uint32_t c = 0; c < chunks.size(); ++c) {
@@ -889,16 +921,23 @@ void DeepSeek41Target::addVerifyInput(metal::CommandGraph &graph, const QwenVeri
   for (uint32_t table = 0; table < engramLayers; ++table) params.first_rows[table] = weights_.engramFirstRows[table];
   ops::Engram::addHash(graph, s.tokens, s.prior, weights_.engramTokenMap, weights_.engramMultipliers,
                        weights_.engramPrimes, weights_.engramOffsets, s.engramIds, params);
-  // A decode step stages a few rows a lane, most of them cached, so its
-  // host step is short and keeps the GPU awake (Qwen4Steps::addVerifyInput).
+  // A decode step stages a few rows a lane, half of them cached and the rest
+  // read from the SSD (1.28 ms in the mean over 21,561 steps of an agent's
+  // run), so its host step is short and keeps the GPU awake
+  // (Qwen4Steps::addVerifyInput). The work after it that reads no staged row
+  // runs beside it, up to the first gather (addEngram): the embedding and the
+  // layers before the first Engram layer. SPLASH_DEEPSEEK_BESIDE=0 in the
+  // environment runs none.
   const uint64_t count = uint64_t{engramLayers} * rows * (d_.engramNgram - 1) * d_.engramHeads;
-  graph.host(
+  const char *beside = std::getenv("SPLASH_DEEPSEEK_BESIDE");
+  graph.hostBeside(
       [store = weights_.streamedTable, ids = s.engramIds, slots = s.engramSlots, staging = s.engramStaging, count] {
         const uint64_t rowBytes = store->table().rowBytes;
         store->stage({contents<const uint32_t>(ids), count}, {contents<uint8_t>(staging), count * rowBytes},
                      {contents<uint32_t>(slots), count}, SparseRowUse::Decode, false);
       },
-      {}, metal::HostStepGpu::Awake);
+      metal::HostStepGpu::Awake, {s.engramSlots, s.engramStaging});
+  if (beside && std::string_view(beside) == "0") graph.joinHost();
 }
 
 // A decode step's rows, in the target's layout (addVerifyInput), from the

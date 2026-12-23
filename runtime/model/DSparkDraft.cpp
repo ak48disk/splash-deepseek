@@ -453,6 +453,14 @@ void DSparkDraft::addSelection(metal::CommandGraph &graph, const ops::DraftSelec
                           .block = dspark.blockSize,
                           .position = 0,
                           .lane_rows = kLaneRows};
+  // A sampled lane draws its proposals (DSparkStepParams).
+  // SPLASH_DEEPSEEK_DRAW=0 in the environment proposes the argmax for it too.
+  const char *setting = std::getenv("SPLASH_DEEPSEEK_DRAW");
+  for (uint32_t lane = 0; lane < count && !(setting && std::string_view(setting) == "0"); ++lane) {
+    params.temperature[lane] = lanes[lane].temperature;
+    params.noise[lane][0] = static_cast<uint32_t>(lanes[lane].noise);
+    params.noise[lane][1] = static_cast<uint32_t>(lanes[lane].noise >> 32);
+  }
   const metal::MetalBuffer markov = backend_.view(s.markov, 0, uint64_t{count} * dspark.markovRank * 2);
   for (uint32_t position = 0; position < dspark.blockSize; ++position) {
     params.position = position;
@@ -461,7 +469,7 @@ void DSparkDraft::addSelection(metal::CommandGraph &graph, const ops::DraftSelec
                       layout.vocabularySize, 0, ops::FloatOutput::Float32, ops::FloatTile::Simdgroup);
     ops::DSparkMarkov::addStep(graph,
                                {tree.logits, s.bias, s.streams, s.ffnMixes, markov, weights_.confidence, s.proposals,
-                                s.confidence, s.previous},
+                                s.confidence, s.previous, tree.candidates, tree.treeNext, tree.treeDraws},
                                params);
   }
   ops::DSparkMarkov::addTrees(graph,
