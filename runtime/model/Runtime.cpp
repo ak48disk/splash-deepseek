@@ -39,6 +39,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <iomanip>
@@ -913,8 +914,15 @@ struct Runtime::Impl {
       // DSpark's confidences are its own: its lanes' models start from its
       // prior.
       verifyBudget.emplace(model.draft.layout.dspark() ? VerifyBudget::kDSparkPrior : VerifyBudget::kPrior);
-      if (model.expertStore()) {
-        costLine.emplace(stepClasses);
+      // DeepSeek-V4.1-Flash's rows cost their experts' reads, in memory as
+      // from a store (CostLine). SPLASH_DEEPSEEK_FLOOR=0 in the environment
+      // prices its resident steps by the start's table.
+      const char *floors = std::getenv("SPLASH_DEEPSEEK_FLOOR");
+      const bool residentLine = !model.expertStore() && model.draft.layout.dspark() &&
+                                geometry.target.ffnKind == QwenFfnKind::SparseMoe &&
+                                !(floors && std::string_view(floors) == "0");
+      if (model.expertStore() || residentLine) {
+        costLine.emplace(stepClasses, residentLine);
       } else if (drafts()) {
         stepCosts.emplace(stepClasses, mostStepRows, geometry.target.ffnKind == QwenFfnKind::SparseMoe);
         // Each lane count's measurement fits the startup runway from its
@@ -3861,7 +3869,9 @@ struct Runtime::Impl {
     };
     if (costLine && planned && commits) {
       const double sample = sampled();
-      costLine->observe(step.lanes, constrained, laid, retained, sample);
+      // The line is of steps within a draft's block a lane.
+      if (step.rows <= step.lanes * CostLine::kBlockRows)
+        costLine->observe(step.lanes, constrained, laid, retained, sample);
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
       stepChoices.back().sampleMilliseconds = sample;
 #endif
@@ -4668,11 +4678,13 @@ Runtime::decodeAsync(const BatchPlan &plan,
     proposals[lane] = impl_->proposeChain(entry, lane, policy, depths[lane]);
     curves[lane] = impl_->laneCurve(entry, proposals[lane], depths[lane]);
     // The rows the lane holds: its anchor and its tree to its depth, DSpark's
-    // no deeper than its block, or, for a chain that is its tree alone (a
+    // no deeper than its block (but where a line prices its siblings and its
+    // lookup chain too, CostLine::wide), or, for a chain that is its tree alone (a
     // forced one, which grows no tree beside it), the chain.
     const bool alone = proposals[lane].forced || proposals[lane].alone;
     holds[lane] = 1 + (alone ? std::min(proposals[lane].chain, depths[lane])
-                             : impl_->dsparkModel ? std::min(impl_->geometry.draft.blockSize, depths[lane])
+                             : impl_->dsparkModel && !(impl_->costLine && impl_->costLine->wide())
+                                 ? std::min(impl_->geometry.draft.blockSize, depths[lane])
                                                   : depths[lane]);
     requests[lane] = &entry;
     logicalPositions[lane] = item.logicalPosition;

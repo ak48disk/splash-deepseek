@@ -382,7 +382,6 @@ template [[host_name("moe_expert_gguf_m8k2_gate_up_mixed_clamp10")]] kernel MoeE
 // device coherence on both sides: a fence alone does not make ordinary device stores visible to another group.
 // The down pass loads its own live rows through that pointer, including the staged matmul's left operand.
 constant constexpr uint kMoeChainedReady = 1, kMoeChainedGivenUp = 2;
-static_assert(MOE_CHAINED_MAX_DOWN_COLUMNS <= GGUF_STAGED_THREADS, "a thread marks each down column tile");
 template <ushort Rows, ushort Tables, uint Shared, class Activation, ushort Partitions>
 kernel void moe_expert_gguf_chained(
     device bfloat *input [[buffer(0)]], device const MoeTileDescriptor *tiles [[buffer(1)]],
@@ -415,8 +414,8 @@ kernel void moe_expert_gguf_chained(
         grouped_routes, p.gate_up, chunks, uint2(i % G, y), simd_lane, simd_group, stage, tl);
     device atomic_uint *tile = counters + y * moe_chained_tile_words(D);
     if (!split_arrive_last(tile, G, thread_index, arrival)) return;
-    if (thread_index < D)
-      marks[thread_index] = atomic_exchange_explicit(tile + 1 + thread_index, kMoeChainedReady, memory_order_relaxed);
+    for (uint x = thread_index; x < D; x += Partitions * GGUF_STAGED_THREADS)
+      marks[x] = atomic_exchange_explicit(tile + 1 + x, kMoeChainedReady, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint x = 0; x < D; ++x)
       if (marks[x] == kMoeChainedGivenUp) {

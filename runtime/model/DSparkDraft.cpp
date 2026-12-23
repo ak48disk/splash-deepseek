@@ -64,7 +64,7 @@ struct DSparkDraft::Scratch {
   uint32_t contextRows = 0;
   uint32_t keyStride = 0;
   metal::MetalBuffer streams, attentionMixes, ffnMixes, firstMixes, mixChunks, x, qa, qr, q, qRotated, raw, block;
-  metal::MetalBuffer keyIndices, keyCounts, scores, parts, out, rotatedBack, groupInput, groupOutput, joined;
+  metal::MetalBuffer keyIndices, keyCounts, scores, parts, out, groupInput, groupOutput, joined;
   // Each lane's block of its rows (SplashLaneRows), which its MoE routes.
   metal::MetalBuffer branch, zeros, ffnOut, blocks, frequencies;
   ops::MoeScratch moe;
@@ -121,9 +121,8 @@ void layoutScratch(const DSparkWeights &weights, const ops::Projection &head, co
     parts = std::max(parts, ops::LatentAttention::partBytes(layout.attentionQueryHeads, blockRows));
   s.parts = allocate(parts, "dspark/parts");
   s.out = allocate(r * heads * kLatent * 4, "dspark/attention-out");
-  s.rotatedBack = allocate(r * width * 2, "dspark/rotated-back");
-  s.groupInput = allocate(r * d.groupWidth(layout.attentionWidth) * 2, "dspark/group-input");
-  s.groupOutput = allocate(r * d.outputRank * 2, "dspark/group-output");
+  s.groupInput = allocate(r * layout.attentionWidth * 2, "dspark/group-input");
+  s.groupOutput = allocate(r * d.outputGroups * d.outputRank * 2, "dspark/group-output");
   s.joined = allocate(r * d.outputGroups * d.outputRank * 2, "dspark/joined");
   s.branch = allocate(r * hidden * 2, "dspark/branch");
   s.zeros = allocate(r * hidden * 2, "dspark/zeros");
@@ -340,7 +339,7 @@ void DSparkDraft::addDecode(metal::CommandGraph &graph, const DSparkDecodeBuffer
     for (uint32_t row = 0; row < stride; ++row) commitPositions[lane * stride + row] = cacheLengths[lane] + row;
   }
   const uint32_t heads = layout.attentionQueryHeads, width = layout.attentionWidth, pairs = layout.rotaryPairs;
-  const uint32_t groupWidth = d.groupWidth(width), rank = d.outputRank, joinedWidth = d.outputGroups * rank;
+  const uint32_t groupWidth = d.groupWidth(width), rank = d.outputRank;
   // Each block row's keys: its lane's ring's filled slots, then every row of
   // its block, which attend each other whatever their order.
   auto *indices = contents<uint32_t>(s.keyIndices);
@@ -362,12 +361,13 @@ void DSparkDraft::addDecode(metal::CommandGraph &graph, const DSparkDecodeBuffer
   const char *setting = std::getenv("SPLASH_DEEPSEEK_MATRIX");
   const bool matrix = backend_.capabilities().appleGpuFamily >= 10 && !(setting && std::string_view(setting) == "0");
   ops::ManifoldHyperConnection::addInit(graph, buffers.input, s.streams, mhc_, rows);
-  metal::MetalBuffer previous = s.firstMixes;
   for (uint32_t index = 0; index < layout.layers; ++index) {
     const DeepSeek41LayerWeights &layer = weights_.layers[index];
     ops::ManifoldHyperConnection::addMix(graph, s.streams, layer.attentionMix.fn, layer.attentionMix.scale,
                                          layer.attentionMix.base, s.mixChunks, s.attentionMixes, mhc_, rows);
-    ops::ManifoldHyperConnection::addPreNorm(graph, s.streams, previous, layer.attentionNorm.buffer, s.x, mhc_, rows);
+    if (!index)
+      ops::ManifoldHyperConnection::addPreNorm(graph, s.streams, s.firstMixes, layer.attentionNorm.buffer, s.x, mhc_,
+                                               rows);
     project(graph, s.x, layer.queryA, s.qa, rows);
     ops::LatentRotation::add(graph, s.qa, false, layer.queryNorm.buffer, s.frequencies, s.positions, s.qr,
                              {1, d.queryRank, 0, false, ops::LatentRounding::None, true, d.normEpsilon}, rows);
@@ -391,29 +391,40 @@ void DSparkDraft::addDecode(metal::CommandGraph &graph, const DSparkDecodeBuffer
                                 layer.sinks, laneRows(s.scores, uint64_t{heads} * s.keyStride * 4), s.parts,
                                 laneRows(s.out, uint64_t{heads} * kLatent * 4), heads, s.keyStride, scale, block, matrix);
     }
-    ops::LatentRotation::add(graph, s.out, true, layer.queryNorm.buffer, s.frequencies, s.positions,
-                             s.rotatedBack, {heads, kLatent, pairs, true, ops::LatentRounding::Fp8, false, 0.0F},
+    uint32_t stacked = rows; // as DeepSeek41Target's groups
+    for (uint32_t group = 0; group < d.outputGroups; ++group)
+      stacked = std::max(stacked, operators_.linear().storageRows(rows, layer.outputA[group].shape()));
+    ops::LatentRotation::add(graph, s.out, true, layer.queryNorm.buffer, s.frequencies, s.positions, s.groupInput,
+                             {heads, kLatent, pairs, true, ops::LatentRounding::Fp8, false, 0.0F,
+                              heads / d.outputGroups, stacked},
                              rows);
-    for (uint32_t group = 0; group < d.outputGroups; ++group) {
-      ops::RowCopy::add(graph, s.rotatedBack, {0, width, group * groupWidth}, s.groupInput, {0, groupWidth, 0}, rows,
-                        groupWidth);
-      project(graph, s.groupInput, layer.outputA[group], s.groupOutput, rows);
-      ops::RowCopy::add(graph, s.groupOutput, {0, rank, 0}, s.joined, {0, joinedWidth, group * rank}, rows, rank);
+    if (!operators_.linear().addSideBySide(graph, backend_, s.groupInput, stacked, layer.outputA, s.joined, rows,
+                                           s.decodeLinear)) {
+      const auto groupRows = [&](const metal::MetalBuffer &buffer, uint32_t group, uint64_t values) {
+        const uint64_t bytes = stacked * values * 2;
+        return backend_.view(buffer, group * bytes, bytes);
+      };
+      for (uint32_t group = 0; group < d.outputGroups; ++group)
+        project(graph, groupRows(s.groupInput, group, groupWidth), layer.outputA[group],
+                groupRows(s.groupOutput, group, rank), rows);
+      ops::RowCopy::addGroups(graph, s.groupOutput, s.joined, rows, d.outputGroups, rank, stacked, true);
     }
     project(graph, s.joined, layer.outputB, s.branch, rows);
-    ops::ManifoldHyperConnection::addPost(graph, s.streams, s.branch, s.attentionMixes, mhc_, rows);
+    // Each sublayer's output with the next one's norm of the streams, the
+    // last one's with the head's.
+    ops::ManifoldHyperConnection::addPostNorm(graph, s.streams, s.branch, s.attentionMixes, layer.ffnNorm.buffer, s.x,
+                                              mhc_, rows);
     ops::ManifoldHyperConnection::addMix(graph, s.streams, layer.ffnMix.fn, layer.ffnMix.scale, layer.ffnMix.base,
                                          s.mixChunks, s.ffnMixes, mhc_, rows);
-    ops::ManifoldHyperConnection::addPreNorm(graph, s.streams, s.attentionMixes, layer.ffnNorm.buffer, s.x, mhc_,
-                                             rows);
     ops::MoE::addRouting(graph, ffn, layer.ffn, plan);
     ops::MoE::addRouted(graph, ffn, layer.ffn, plan);
-    ops::ManifoldHyperConnection::addPost(graph, s.streams, s.ffnOut, s.ffnMixes, mhc_, rows);
-    previous = s.ffnMixes;
+    ops::ManifoldHyperConnection::addPostNorm(
+        graph, s.streams, s.ffnOut, s.ffnMixes,
+        index + 1 == layout.layers ? weights_.outputNorm.buffer : weights_.layers[index + 1].attentionNorm.buffer, s.x,
+        mhc_, rows);
   }
-  // The head: the last mix's pre-sum through the output norm, the target's
-  // logits of it.
-  ops::ManifoldHyperConnection::addPreNorm(graph, s.streams, s.ffnMixes, weights_.outputNorm.buffer, s.x, mhc_, rows);
+  // The head: the target's logits of the last mix's pre-sum through the
+  // output norm.
   project(graph, s.x, head_, buffers.logits, rows);
 }
 

@@ -25,6 +25,11 @@ public:
   static void add(metal::CommandGraph &graph, metal::MetalBuffer source,
                   RowRegion from, metal::MetalBuffer destination, RowRegion to,
                   uint32_t rows, uint32_t width);
+  // Every group's rows of `width` values at once: bf16 [rows][groups][width]
+  // to [groups][stride][width], whose rows past `rows` it leaves, or, `join`,
+  // back.
+  static void addGroups(metal::CommandGraph &graph, metal::MetalBuffer source, metal::MetalBuffer destination,
+                        uint32_t rows, uint32_t groups, uint32_t width, uint32_t stride, bool join);
 };
 
 } // namespace splash::ops

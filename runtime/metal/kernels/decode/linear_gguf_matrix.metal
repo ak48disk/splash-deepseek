@@ -25,6 +25,11 @@ namespace gguf_matrix {
 struct Planes {
   device uchar *w0, *w1, *meta;
 };
+// Those of arguments a kernel declares read alone, as it does its weights: the
+// backend runs beside each other the dispatches that share what none writes.
+inline Planes planes_of(device const uchar *w0, device const uchar *w1, device const uchar *meta) {
+  return {const_cast<device uchar *>(w0), const_cast<device uchar *>(w1), const_cast<device uchar *>(meta)};
+}
 
 // A threadgroup's memory: the codebook formats' pair table, each simdgroup's sums of one fragment, and the split's
 // arrival. (Folding them in two rounds through half of it, the upper simdgroups' sums added into the lower ones'
@@ -261,8 +266,8 @@ inline void project_trellis(device const bfloat *input, device const uint *tiles
 // tensor's planes (w0, w1, meta), output; then the residual (_r) or the gate scratch (_g), none for _a and _l; then the
 // split partials and counters (any buffer when unsplit) and GgufColumnParams.
 #define GGUF_MATRIX_ARGS                                                                                       \
-  device const bfloat *input [[buffer(0)]], device uchar *w0 [[buffer(1)]], device uchar *w1 [[buffer(2)]],   \
-      device uchar *meta [[buffer(3)]]
+  device const bfloat *input [[buffer(0)]], device const uchar *w0 [[buffer(1)]], device const uchar *w1 [[buffer(2)]],   \
+      device const uchar *meta [[buffer(3)]]
 #define GGUF_MATRIX_SPLIT_ARGS(i)                                                                              \
   device coherent(device) float *partials [[buffer(i)]], device atomic_uint *counters [[buffer(i + 1)]]
 #define GGUF_MATRIX_THREAD_ARGS                                                                                \
@@ -272,14 +277,14 @@ inline void project_trellis(device const bfloat *input, device const uint *tiles
   kernel void Name(GGUF_MATRIX_ARGS, device Out *output [[buffer(4)]], GGUF_MATRIX_SPLIT_ARGS(5),              \
                    constant GgufColumnParams &p [[buffer(7)]], GGUF_MATRIX_THREAD_ARGS) {                      \
     threadgroup gguf_matrix::Shared shared;                                                                    \
-    gguf_matrix::project<Ep, F, Out>(input, {w0, w1, meta}, input, output, partials, counters, p, group.x,     \
+    gguf_matrix::project<Ep, F, Out>(input, gguf_matrix::planes_of(w0, w1, meta), input, output, partials, counters, p, group.x,     \
                                      group.y, group.z, sg, lane, shared);                                      \
   }
 #define GGUF_MATRIX_AUX(Name, Ep, F)                                                                           \
   kernel void Name(GGUF_MATRIX_ARGS, device bfloat *output [[buffer(4)]], device const bfloat *aux [[buffer(5)]], \
                    GGUF_MATRIX_SPLIT_ARGS(6), constant GgufColumnParams &p [[buffer(8)]], GGUF_MATRIX_THREAD_ARGS) { \
     threadgroup gguf_matrix::Shared shared;                                                                    \
-    gguf_matrix::project<Ep, F, bfloat>(input, {w0, w1, meta}, aux, output, partials, counters, p, group.x,    \
+    gguf_matrix::project<Ep, F, bfloat>(input, gguf_matrix::planes_of(w0, w1, meta), aux, output, partials, counters, p, group.x,    \
                                         group.y, group.z, sg, lane, shared);                                   \
   }
 // A fused projection's segments in one dispatch (kernels/common/gguf_segments.h), as gguf_column_fused runs them:
@@ -302,7 +307,7 @@ kernel void gguf_matrix_u_m16(GGUF_MATRIX_ARGS, device bfloat *output [[buffer(4
   (void)partials;
   (void)counters;
   threadgroup gguf_matrix::Shared shared;
-  gguf_matrix::project_hyper_mix(input, {w0, w1, meta}, normalized, output, p, group.x, group.z, sg, lane, shared);
+  gguf_matrix::project_hyper_mix(input, gguf_matrix::planes_of(w0, w1, meta), normalized, output, p, group.x, group.z, sg, lane, shared);
 }
 #define GGUF_MATRIX_ROWS(F, R)                                                                                 \
   GGUF_MATRIX_PLAIN(gguf_matrix_a_m##R, EpNone, bfloat, F)                                                     \

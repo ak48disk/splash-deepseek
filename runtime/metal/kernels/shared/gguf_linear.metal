@@ -716,8 +716,8 @@ using GgufDecodeInt8Kernel = void(device char *, device uchar *, device uchar *,
 using GgufDecodeInt8GateUpKernel = void(device char *, device uchar *, device uchar *, device uchar *, device uchar *,
                                         device uchar *, device uchar *, device bfloat *, device coherent(device) float *,
                                         device atomic_uint *, constant GgufDecodeParams &, uint2, uint);
-using GgufDecodeInt8FusedKernel = void(device char *, device uchar *, device uchar *, device uchar *, device uchar *,
-                                       device uchar *, device uchar *, device uchar *, device uchar *, device uchar *,
+using GgufDecodeInt8FusedKernel = void(device char *, device const uchar *, device const uchar *, device const uchar *, device const uchar *,
+                                       device const uchar *, device const uchar *, device const uchar *, device const uchar *, device const uchar *,
                                        device bfloat *, device coherent(device) float *, device atomic_uint *,
                                        constant GgufDecodeFusedParams &, uint3, uint, uint);
 #define GGUF_DECODE_INT8(F, f, R, ep, Ep, Out)                                                                     \

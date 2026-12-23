@@ -159,8 +159,8 @@ static_assert(sizeof(MoeTileCount) == 92,
 
 // A chained pass's counters of a tile (kernels/shared/moe_gguf.metal): the
 // arrivals of its gate/up threadgroups, then a word per down column tile, at
-// most MOE_CHAINED_MAX_DOWN_COLUMNS (a hidden size of 4096).
-#define MOE_CHAINED_MAX_DOWN_COLUMNS 64u
+// most MOE_CHAINED_MAX_DOWN_COLUMNS (a hidden size of 8192).
+#define MOE_CHAINED_MAX_DOWN_COLUMNS 128u
 inline uint32_t moe_chained_tile_words(uint32_t down_columns) {
   return 1u + down_columns;
 }

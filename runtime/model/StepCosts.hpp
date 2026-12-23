@@ -295,8 +295,22 @@ private:
 // none (the M4: 51.35 and 52.71 ms a token against 50.59 to 51.24): it then
 // starts from the seed's slope, a third of such a store's, and verifies
 // whole blocks.
+//
+// DeepSeek-V4.1-Flash's cycles take the line too where its experts stay in
+// memory (`wide`): a row there costs its experts' reads, which no start's
+// table tells. Its table, of steps whose rows route alike, reads 1.4 ms a
+// row to 8 rows and none past them, where an agent's cycles on a 64-core M5
+// Ultra take 28.1 ms and 2.4 a row their lane holds, whatever the step's rows
+// up to 8 (a row of no lane costs nothing), and 3.3 more from 9 to 16: 36.1
+// against 43.4 ms at 8 rows, 35.9 against 57 at 16. A lone lane whose last
+// chances pass the floor beyond a block by more than the wide step's cost
+// takes a verify block, as a long copy fills one. Replayed over 1833 logged
+// trees, the floor gives 6% more tokens a second than the table's choice.
 class CostLine final {
 public:
+  // What a step past a draft's block costs a lone lane beside its rows, in
+  // rows (3.3 ms of 2.4 a row).
+  static constexpr double kWideRows = 1.4;
   static constexpr uint32_t kLanes = SPLASH_MAXIMUM_BATCH_WIDTH;
   static constexpr uint32_t kBlockRows = StepCosts::kNarrowCap;
   // Every kExploreCycles-th cycle of a lane count verifies every row, which
@@ -315,7 +329,9 @@ public:
   // (Runtime::Impl::chooseStep): at eight lanes of Qwen3.6-35B-A3B on a
   // 10-core M4, a step past it, which loads its experts in two rounds, took
   // 11.05 ms a token where steps within it took 8.15.
-  explicit CostLine(std::span<const std::vector<uint32_t>, kLanes> classes);
+  explicit CostLine(std::span<const std::vector<uint32_t>, kLanes> classes, bool wide = false);
+  // Whether a lone lane's step may take a verify block.
+  [[nodiscard]] bool wide() const noexcept { return wide_; }
   // Every lane count over the same classes.
   explicit CostLine(std::span<const uint32_t> classes);
 
@@ -365,6 +381,7 @@ private:
   [[nodiscard]] static double seedSlope(uint32_t lanes);
   [[nodiscard]] const Cost &table(uint32_t lanes, bool constrained) const;
 
+  bool wide_ = false;
   // Each lane count's classes.
   std::array<std::vector<uint32_t>, kLanes> classes_;
   std::array<std::array<Cost, kLanes>, 2> tables_{};

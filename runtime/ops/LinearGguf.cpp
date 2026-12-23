@@ -673,7 +673,8 @@ void Linear::addGgufColumn(metal::CommandGraph &graph, const LinearBuffers &b, c
   const auto add = [&](std::string name, std::vector<metal::MetalBuffer> bindings, const QuantizedSegment &s) {
     bindings.insert(bindings.end(), {partials, counters});
     graph.add(std::move(name), std::move(bindings),
-              GgufColumnParams{w.rows, w.matrix.inputSize, w.matrix.outputSize, s.columnOffset, s.formatId, splits},
+              GgufColumnParams{w.rows, w.matrix.inputSize, b.outputStride ? b.outputStride : w.matrix.outputSize,
+                               b.outputColumn + s.columnOffset, s.formatId, splits},
               {s.outputSize / GGUF_COLUMN_COLUMNS, splits, 1}, {GGUF_COLUMN_THREADS, 1, 1});
     specializeFormats(graph, std::array{&s});
   };
@@ -807,7 +808,8 @@ void Linear::addGgufMatrix(metal::CommandGraph &graph, const LinearBuffers &b, c
                                : std::string("gguf_matrix_") + epilogue) +
                   rows,
               std::move(bindings),
-              GgufColumnParams{w.rows, w.matrix.inputSize, w.matrix.outputSize, s.columnOffset, s.formatId, splits},
+              GgufColumnParams{w.rows, w.matrix.inputSize, b.outputStride ? b.outputStride : w.matrix.outputSize,
+                               b.outputColumn + s.columnOffset, s.formatId, splits},
               {s.outputSize / GGUF_COLUMN_COLUMNS, splits, groups.groups}, {GGUF_COLUMN_THREADS, 1, 1});
     specializeFormats(graph, std::array{&s});
   };

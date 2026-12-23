@@ -214,3 +214,49 @@ kernel void mhc_post(device float *streams [[buffer(0)]],
     x[j * p.hidden] = v;
   }
 }
+
+// mhc_post, then mhc_pre_norm of the streams it writes, by the same mixes, in
+// one: a decode step's few rows. A threadgroup per row, as mhc_pre_norm's,
+// each value the two passes'.
+kernel void mhc_post_norm(device float *streams [[buffer(0)]],
+                          device const bfloat *branch [[buffer(1)]],
+                          device const float *mixes [[buffer(2)]],
+                          device const float *norm [[buffer(3)]],
+                          device bfloat *output [[buffer(4)]],
+                          constant ManifoldHyperParams &p [[buffer(5)]],
+                          uint row [[threadgroup_position_in_grid]],
+                          uint tid [[thread_index_in_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]],
+                          uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float partials[kSimdgroups];
+  if (row >= p.rows) return;
+  device float *x = streams + ulong(row) * kStreams * p.hidden;
+  device const bfloat *b = branch + ulong(row) * p.hidden;
+  device const float *mix = mixes + ulong(row) * kMixes;
+  float m[kMixes];
+  for (uint k = 0; k < kMixes; ++k) m[k] = mix[k];
+  float values[MHC_MAX_HIDDEN / kThreads];
+  float squares = 0.0f;
+  for (uint d = tid, i = 0; d < p.hidden; d += kThreads, ++i) {
+    float residual[kStreams];
+    for (uint s = 0; s < kStreams; ++s) residual[s] = x[s * p.hidden + d];
+    const float out = float(b[d]);
+    float sum = 0.0f;
+    for (uint j = 0; j < kStreams; ++j) {
+      float v = m[kStreams + j] * out;
+      for (uint k = 0; k < kStreams; ++k) v = fma(m[kComb + k * kStreams + j], residual[k], v);
+      x[j * p.hidden + d] = v;
+      sum = fma(m[j], v, sum);
+    }
+    values[i] = sum;
+    squares = fma(sum, sum, squares);
+  }
+  squares = simd_sum(squares);
+  if (lane == 0) partials[sg] = squares;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float total = 0.0f;
+  for (uint g = 0; g < kSimdgroups; ++g) total += partials[g];
+  const float inverse = rsqrt(total / float(p.hidden) + p.norm_epsilon);
+  device bfloat *normalized = output + ulong(row) * p.hidden;
+  for (uint d = tid, i = 0; d < p.hidden; d += kThreads, ++i) normalized[d] = bfloat(values[i] * inverse * norm[d]);
+}

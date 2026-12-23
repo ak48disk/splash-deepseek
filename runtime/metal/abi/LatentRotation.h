@@ -41,7 +41,12 @@ struct LatentRotationParams {
   // Whether to RMS normalize each vector by the norm's weights first.
   uint32_t normalize;
   float norm_epsilon;
+  // With group_vectors, the output is [vectors / group_vectors][group_rows]
+  // [group_vectors][width], its rows past `rows` left; else [rows][vectors]
+  // [width], as the input.
+  uint32_t group_vectors;
+  uint32_t group_rows;
 };
 
-static_assert(sizeof(LatentRotationParams) == 32,
-              "latent rotation parameters are 32 bytes on both sides");
+static_assert(sizeof(LatentRotationParams) == 40,
+              "latent rotation parameters are 40 bytes on both sides");

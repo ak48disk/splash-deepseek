@@ -409,6 +409,10 @@ struct LinearBuffers final {
   // What the scratch table holds (for example after fused RMSNorm). A plan
   // that reads a table prepares one unless this describes its input.
   PreparedInput prepared{};
+  // The column and matrix tiles' output rows' stride and the first column
+  // they write in it: the projection's own outputs from 0 on, unless
+  // addSideBySide sets them.
+  uint32_t outputStride = 0, outputColumn = 0;
 };
 
 // Whether plans may round activations to int8 where an int8-activation path
@@ -512,6 +516,14 @@ public:
   void addProjection(metal::CommandGraph &graph, metal::MetalBuffer input, const Projection &projection,
                      metal::MetalBuffer output, uint32_t rows, LinearScratch scratch = {},
                      uint32_t chunkRows = 0) const;
+  // `projections` of one shape, each of its own `rows` rows of `inputs`
+  // ([projections][stride][inputs], stride at least storageRows), into rows
+  // of all their outputs side by side, beside each other; false, and nothing
+  // added, where a plan of one takes no such rows.
+  [[nodiscard]] bool addSideBySide(metal::CommandGraph &graph, const metal::MetalBackend &backend,
+                                   const metal::MetalBuffer &inputs, uint32_t stride,
+                                   std::span<const Projection> projections, const metal::MetalBuffer &output,
+                                   uint32_t rows, const LinearScratch &scratch) const;
   void addResidualProjection(metal::CommandGraph &graph, metal::MetalBuffer input, const Projection &projection,
                              metal::MetalBuffer residual, metal::MetalBuffer output, uint32_t rows,
                              LinearScratch scratch, uint32_t chunkRows = 0) const;

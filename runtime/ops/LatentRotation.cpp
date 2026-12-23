@@ -24,7 +24,10 @@ void LatentRotation::add(metal::CommandGraph &graph, metal::MetalBuffer input, b
   if (shape.normalize) requireBytes(norm, uint64_t{shape.width} * sizeof(float), "latent rotation norm");
   requireBytes(frequencies, uint64_t{shape.ropePairs} * sizeof(float), "latent rotation frequencies");
   requireBytes(positions, uint64_t{rows} * sizeof(uint32_t), "latent rotation positions");
-  requireBytes(output, values * sizeof(uint16_t), "latent rotation output");
+  if (shape.groupVectors && (shape.vectors % shape.groupVectors || shape.groupRows < rows))
+    throw std::invalid_argument("invalid latent rotation groups");
+  requireBytes(output, (shape.groupVectors ? values / rows * shape.groupRows : values) * sizeof(uint16_t),
+               "latent rotation output");
   const LatentRotationParams params{rows,
                                     shape.vectors,
                                     shape.width,
@@ -32,7 +35,9 @@ void LatentRotation::add(metal::CommandGraph &graph, metal::MetalBuffer input, b
                                     shape.inverse ? 1u : 0u,
                                     static_cast<uint32_t>(shape.rounding),
                                     shape.normalize ? 1u : 0u,
-                                    shape.normEpsilon};
+                                    shape.normEpsilon,
+                                    shape.groupVectors,
+                                    shape.groupRows};
   // An unnormalized rotation binds its frequencies in the norm's slot.
   metal::MetalBuffer weights = shape.normalize ? std::move(norm) : frequencies;
   graph.add(floatInput ? "latent_rotation_f32" : "latent_rotation_bf16",

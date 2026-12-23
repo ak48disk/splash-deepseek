@@ -89,7 +89,10 @@ inline void latent_rotate(device const In *input, device const float *norm, devi
       }
     }
   }
-  for (uint i = 0; i < n; ++i) output[base + i] = bfloat(v[i]);
+  const ulong to = p.group_vectors ? ((ulong(vector / p.group_vectors) * p.group_rows + row) * p.group_vectors +
+                                      vector % p.group_vectors) * p.width + first
+                                   : base;
+  for (uint i = 0; i < n; ++i) output[to + i] = bfloat(v[i]);
 }
 
 #define LATENT_ROTATION_ENTRY(Name, In)                                                                         \

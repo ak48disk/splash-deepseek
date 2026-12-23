@@ -95,7 +95,7 @@ struct DeepSeek41Target::Scratch {
   metal::MetalBuffer mixChunks, branch, latentsRaw, latents, compressKv, compressGate, pooled, groupNormalized,
       compressed, indexKeysFloat, indexKeys;
   metal::MetalBuffer qa, qr, q, qRotated, indexQueries, indexRotated, indexWeights, indexScores, blockScores;
-  metal::MetalBuffer keyIndices, keyCounts, scores, parts, out, rotatedBack, groupInput, groupOutput, joined;
+  metal::MetalBuffer keyIndices, keyCounts, scores, parts, out, groupInput, groupOutput, joined;
   metal::MetalBuffer engramRows, engramKv;
   metal::MetalBuffer layerLatents, sourceKv, sourceGate, prior, tokens, laneCounts, laneLayout;
 };
@@ -174,9 +174,8 @@ void layoutScratch(const DeepSeek41Layout &layout, const ops::ManifoldHyperShape
     // LATENT_ATTENTION_MAX_SPLITS parts of all of them (LatentAttention::splits).
     s.parts = allocate(uint64_t{LATENT_ATTENTION_MAX_SPLITS} * heads * kLatent * 4, "deepseek41/parts");
     s.out = allocate(tile * heads * kLatent * 4, "deepseek41/attention-out");
-    s.rotatedBack = allocate(tile * width * 2, "deepseek41/rotated-back");
-    s.groupInput = allocate(uint64_t{tile} * d.groupWidth(layout.attentionWidth) * 2, "deepseek41/group-input");
-    s.groupOutput = allocate(uint64_t{tile} * d.outputRank * 2, "deepseek41/group-output");
+    s.groupInput = allocate(uint64_t{tile} * layout.attentionWidth * 2, "deepseek41/group-input");
+    s.groupOutput = allocate(uint64_t{tile} * d.outputGroups * d.outputRank * 2, "deepseek41/group-output");
     s.joined = allocate(uint64_t{tile} * d.outputGroups * d.outputRank * 2, "deepseek41/joined");
     s.engramRows = allocate(uint64_t{tile} * d.engramWidth() * 2, "deepseek41/engram-rows");
     s.engramKv = allocate(tile * (MHC_STREAMS + 1) * hidden * 2, "deepseek41/engram-kv");
@@ -481,7 +480,8 @@ void DeepSeek41Target::addAttention(metal::CommandGraph &graph, const Scratch &s
                                     bool decode, uint32_t index, std::span<const Rows> sequences,
                                     uint32_t rows, const metal::MetalBuffer &normalized,
                                     const metal::MetalBuffer &previousMixes,
-                                    std::span<const SplashKvLayer> kvLayers, bool sourced) const {
+                                    std::span<const SplashKvLayer> kvLayers, bool sourced,
+                                    SublayerSteps steps) const {
   const DeepSeek41Layout &layout = weights_.layout;
   const DeepSeek41LayerWeights &layer = weights_.layers[index];
   const bool compressed = DeepSeek41Dimensions::has(d_.compressedLayers, index);
@@ -489,11 +489,12 @@ void DeepSeek41Target::addAttention(metal::CommandGraph &graph, const Scratch &s
   const uint32_t hidden = layout.hiddenSize, heads = layout.attentionQueryHeads, width = layout.attentionWidth;
   const uint32_t pairs = layout.rotaryPairs, window = layout.slidingWindow, topK = d_.indexerTopGroups;
   const uint32_t keyStride = window + topK, source = sourceOf(index);
-  const uint32_t groupWidth = d_.groupWidth(width), rank = d_.outputRank, joinedWidth = d_.outputGroups * rank;
+  const uint32_t groupWidth = d_.groupWidth(width), rank = d_.outputRank;
   ops::ManifoldHyperConnection::addMix(graph, s.streams, layer.attentionMix.fn, layer.attentionMix.scale,
                                        layer.attentionMix.base, s.mixChunks, s.attentionMixes, mhc_, rows);
-  ops::ManifoldHyperConnection::addPreNorm(graph, s.streams, previousMixes, layer.attentionNorm.buffer, normalized,
-                                           mhc_, rows);
+  if (!steps.normalized)
+    ops::ManifoldHyperConnection::addPreNorm(graph, s.streams, previousMixes, layer.attentionNorm.buffer, normalized,
+                                             mhc_, rows);
   // The rows' latents, normed, rotated at their positions and rounded to
   // FP8; a decode step keeps every layer's for its commit.
   const metal::MetalBuffer latents =
@@ -541,13 +542,21 @@ void DeepSeek41Target::addAttention(metal::CommandGraph &graph, const Scratch &s
           rowsOf<float>(s.scores, at, count, heads * keyStride), s.parts,
           rowsOf<float>(s.out, at, count, heads * kLatent), heads, keyStride, scale, count, matrix_);
     }
-    ops::LatentRotation::add(graph, s.out, true, layer.queryNorm.buffer, freqs, positions, s.rotatedBack,
-                             {heads, kLatent, pairs, true, ops::LatentRounding::Fp8, false, 0.0F}, n);
-    for (uint32_t group = 0; group < d_.outputGroups; ++group) {
-      ops::RowCopy::add(graph, s.rotatedBack, {0, width, group * groupWidth}, s.groupInput, {0, groupWidth, 0}, n,
-                        groupWidth);
-      project(graph, s.groupInput, layer.outputA[group], s.groupOutput, n, linear);
-      ops::RowCopy::add(graph, s.groupOutput, {0, rank, 0}, s.joined, {0, joinedWidth, group * rank}, n, rank);
+    // Each group's rows, with those its projection's tiles pad, apart from
+    // the others', so the groups' projections run beside each other, into
+    // rows of all their outputs where their plans take them so.
+    uint32_t stacked = n;
+    for (uint32_t group = 0; group < d_.outputGroups; ++group)
+      stacked = std::max(stacked, operators_.linear().storageRows(n, layer.outputA[group].shape()));
+    ops::LatentRotation::add(graph, s.out, true, layer.queryNorm.buffer, freqs, positions, s.groupInput,
+                             {heads, kLatent, pairs, true, ops::LatentRounding::Fp8, false, 0.0F,
+                              heads / d_.outputGroups, stacked},
+                             n);
+    if (!operators_.linear().addSideBySide(graph, backend_, s.groupInput, stacked, layer.outputA, s.joined, n, linear)) {
+      for (uint32_t group = 0; group < d_.outputGroups; ++group)
+        project(graph, rowsOf<uint16_t>(s.groupInput, group * stacked, stacked, groupWidth), layer.outputA[group],
+                rowsOf<uint16_t>(s.groupOutput, group * stacked, stacked, rank), n, linear);
+      ops::RowCopy::addGroups(graph, s.groupOutput, s.joined, n, d_.outputGroups, rank, stacked, true);
     }
     project(graph, s.joined, layer.outputB, decode ? s.branch : fromRow(s.branch, begin, hidden, 2), n, linear);
     // A prefill's indexer layer waits for the host after each
@@ -565,7 +574,11 @@ void DeepSeek41Target::addAttention(metal::CommandGraph &graph, const Scratch &s
         ops::LatentAttention::addRingUpdate(graph, before, step, ring(capture.auxiliary, index), {},
                                             sequence.committed, capture.row, window);
     }
-  ops::ManifoldHyperConnection::addPost(graph, s.streams, s.branch, s.attentionMixes, mhc_, rows);
+  if (steps.next)
+    ops::ManifoldHyperConnection::addPostNorm(graph, s.streams, s.branch, s.attentionMixes, *steps.next, normalized,
+                                              mhc_, rows);
+  else
+    ops::ManifoldHyperConnection::addPost(graph, s.streams, s.branch, s.attentionMixes, mhc_, rows);
 }
 
 void DeepSeek41Target::addStreamCapture(metal::CommandGraph &graph, const metal::MetalBuffer &streams, uint32_t slot,
@@ -658,7 +671,7 @@ void DeepSeek41Target::addLayers(metal::CommandGraph &graph, std::span<const Qwe
         if (const auto slot = geometry_.captureSlot(index)) addCaptures(graph, chunks[part.chunk], part.chunk, *slot);
       }
       addAttention(graph, s, buffers.linearScratch, false, index, part.sequences, part.rows, buffers.normalized,
-                   index ? s.ffnMixes : firstMixes_, kvLayers, index == tailLayer_);
+                   index ? s.ffnMixes : firstMixes_, kvLayers, index == tailLayer_, {});
       ops::ManifoldHyperConnection::addMix(graph, s.streams, layer.ffnMix.fn, layer.ffnMix.scale, layer.ffnMix.base,
                                            s.mixChunks, s.ffnMixes, mhc_, part.rows);
       ops::ManifoldHyperConnection::addPreNorm(graph, s.streams, s.attentionMixes, layer.ffnNorm.buffer,
@@ -941,11 +954,10 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addDecode(metal::CommandGraph 
     if (const auto slot = geometry_.captureSlot(index))
       addStreamCapture(graph, s.streams, *slot, d.capturedTargetHidden, 0, rows);
     addAttention(graph, s, linear, true, index, sequences, rows, chunk.buffers.normalized,
-                 index ? s.ffnMixes : firstMixes_, kvLayers);
+                 index ? s.ffnMixes : firstMixes_, kvLayers, false,
+                 {.normalized = index && !layer.engram, .next = &layer.ffnNorm.buffer});
     ops::ManifoldHyperConnection::addMix(graph, s.streams, layer.ffnMix.fn, layer.ffnMix.scale, layer.ffnMix.base,
                                          s.mixChunks, s.ffnMixes, mhc_, rows);
-    ops::ManifoldHyperConnection::addPreNorm(graph, s.streams, s.attentionMixes, layer.ffnNorm.buffer,
-                                             chunk.buffers.normalized, mhc_, rows);
     ops::MoE::addRouting(graph, ffn, layer.ffn, plan);
     if (layer.ffn.stream) {
       const ops::MoeLoadPart part{&ffn, &plan};
@@ -953,10 +965,17 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addDecode(metal::CommandGraph 
                                 [&] { ops::MoE::addResident(graph, ffn, layer.ffn, plan); });
     }
     ops::MoE::addRouted(graph, ffn, layer.ffn, plan);
-    ops::ManifoldHyperConnection::addPost(graph, s.streams, s.ffnOut, s.ffnMixes, mhc_, rows);
+    // With the next layer's norm of the streams, unless its Engram adds to
+    // them first; the last layer's with the final one.
+    const bool last = index + 1 == layout.layers;
+    if (last || !weights_.layers[index + 1].engram)
+      ops::ManifoldHyperConnection::addPostNorm(
+          graph, s.streams, s.ffnOut, s.ffnMixes,
+          last ? weights_.finalNorm.buffer : weights_.layers[index + 1].attentionNorm.buffer,
+          last ? hidden : chunk.buffers.normalized, mhc_, rows);
+    else
+      ops::ManifoldHyperConnection::addPost(graph, s.streams, s.ffnOut, s.ffnMixes, mhc_, rows);
   }
-  ops::ManifoldHyperConnection::addPreNorm(graph, s.streams, s.ffnMixes, weights_.finalNorm.buffer, hidden, mhc_,
-                                           rows);
   std::array<uint32_t, kLanes> committed{};
   ops::LatentAttention::addLaneRows(graph, hidden, d.finalHidden, {.packed = chunk.buffers.laneRows},
                                     std::span(committed).first(lanes), stride, layout.hiddenSize / 2, false);

@@ -175,6 +175,9 @@ struct ComputeDispatch {
   // The values of the function's uint function constants at indices 0 up,
   // which specialize its pipeline: a pipeline per name and values.
   std::vector<uint32_t> constants = {};
+  // Dispatches of one nonzero value write apart bytes of the buffers they
+  // share, whatever their bindings span (CommandGraph::together).
+  uint32_t together = 0;
 };
 
 // A host step's round trip on the host clock (AwakeClock, the time base of

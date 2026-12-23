@@ -95,6 +95,15 @@ private:
   struct Rows;
   struct Part;
 
+  // What a decode step's attention leaves to the passes beside it: its norm of
+  // the streams, which the sublayer before it took with its output
+  // (ManifoldHyperConnection::addPostNorm); and the norm of the sublayer
+  // after it, which it takes with its own.
+  struct SublayerSteps {
+    bool normalized = false;
+    const metal::MetalBuffer *next = nullptr;
+  };
+
   // A chunk's or a decode step's rows through a layer's Engram and attention
   // (the FFN's mix, routing and experts are addPrefill's and addDecode's).
   void addEngram(metal::CommandGraph &graph, const Scratch &s, const ops::LinearScratch &linear, bool decode,
@@ -102,7 +111,7 @@ private:
   void addAttention(metal::CommandGraph &graph, const Scratch &s, const ops::LinearScratch &linear, bool decode,
                     uint32_t index, std::span<const Rows> sequences, uint32_t rows,
                     const metal::MetalBuffer &normalized, const metal::MetalBuffer &previousMixes,
-                    std::span<const SplashKvLayer> kvLayers, bool sourced = false) const;
+                    std::span<const SplashKvLayer> kvLayers, bool sourced, SublayerSteps steps) const;
   [[nodiscard]] std::optional<Part> tailPart(const QwenTargetPrefillChunk &chunk, uint32_t index,
                                              std::span<const Rows> sequences) const;
   void addLayers(metal::CommandGraph &graph, std::span<const QwenTargetPrefillChunk> chunks,

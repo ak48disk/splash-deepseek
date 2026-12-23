@@ -95,4 +95,19 @@ void ManifoldHyperConnection::addPost(metal::CommandGraph &graph, metal::MetalBu
             {rows, (shape.hidden + kThreads - 1) / kThreads, 1}, {kThreads, 1, 1});
 }
 
+void ManifoldHyperConnection::addPostNorm(metal::CommandGraph &graph, metal::MetalBuffer streams,
+                                          metal::MetalBuffer branch, metal::MetalBuffer mixes,
+                                          metal::MetalBuffer norm, metal::MetalBuffer output,
+                                          ManifoldHyperShape shape, uint32_t rows) {
+  requireShape(shape, rows);
+  requireStreams(streams, shape, rows);
+  requireBytes(branch, uint64_t{rows} * shape.hidden * sizeof(uint16_t), "manifold hyper-connection output");
+  requireMixes(mixes, rows);
+  requireBytes(norm, uint64_t{shape.hidden} * sizeof(float), "manifold hyper-connection norm");
+  requireBytes(output, uint64_t{rows} * shape.hidden * sizeof(uint16_t), "manifold hyper-connection input");
+  graph.add("mhc_post_norm",
+            {std::move(streams), std::move(branch), std::move(mixes), std::move(norm), std::move(output)},
+            params(shape, rows), {rows, 1, 1}, {kThreads, 1, 1});
+}
+
 } // namespace splash::ops

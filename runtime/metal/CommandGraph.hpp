@@ -3,6 +3,7 @@
 #include "MetalBackend.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -111,6 +112,17 @@ public:
     ComputeDispatch &dispatch = dispatches_.back();
     dispatch.addresses = {static_cast<uint32_t>(dispatch.buffers.size() + dispatch.bytes.size()), std::move(buffers),
                           writes};
+  }
+
+  // Names the last `count` dispatches as ones that touch apart bytes of what
+  // any of them writes, though their bindings overlap, so they may run beside
+  // each other (ComputeDispatch::together).
+  void together(size_t count) {
+    if (count > dispatches_.size()) throw std::logic_error("more dispatches together than a graph holds");
+    static std::atomic<uint32_t> last{0};
+    uint32_t id = ++last;
+    if (!id) id = ++last;
+    for (size_t index = dispatches_.size() - count; index < dispatches_.size(); ++index) dispatches_[index].together = id;
   }
 
   // Specializes the last dispatch's pipeline with the values of its uint

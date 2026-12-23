@@ -346,7 +346,7 @@ constexpr std::array<std::array<double, 4>, CostLine::kLanes> kSeed{{
 
 CostLine::CostLine(std::span<const uint32_t> classes) : CostLine(everyLane(classes)) {}
 
-CostLine::CostLine(std::span<const std::vector<uint32_t>, kLanes> classes) {
+CostLine::CostLine(std::span<const std::vector<uint32_t>, kLanes> classes, bool wide) : wide_(wide) {
   requireClasses(classes);
   std::ranges::copy(classes, classes_.begin());
 }
@@ -422,6 +422,15 @@ StepCosts::Choice CostLine::choose(std::span<const std::span<const float>> chanc
   StepCosts::Choice choice{.step = StepCosts::block(holds), .floor = floor};
   if (!(floor > 0.0F))
     return choice;
+  // A lone lane's rows past a block, the best first: worth a verify block
+  // where their chances over the floor pay for the wide step.
+  if (wide_ && lanes == 1 && holds[0] > kBlockRows) {
+    double gain = 0.0;
+    for (size_t row = kBlockRows - 1; row < chances[0].size() && chances[0][row] >= floor; ++row)
+      gain += chances[0][row] - floor;
+    if (gain > kWideRows * floor)
+      return {.step = StepCosts::forced(1, holds[0], StepCosts::kWideCap), .floor = floor};
+  }
   // The lanes' anchors and their chances the floor passes, no more of a lane
   // than the block gives it, or a draft's block of rows in all where they
   // are fewer, and the last rows of the class that holds them.

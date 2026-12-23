@@ -415,6 +415,40 @@ void Linear::addProjection(metal::CommandGraph &graph, metal::MetalBuffer input,
   add(graph, {.input = input, .output = output, .scratch = scratch}, p,
       plan(p, rows, LinearEpilogue::None, nullptr, chunkRows));
 }
+bool Linear::addSideBySide(metal::CommandGraph &graph, const metal::MetalBackend &backend,
+                           const metal::MetalBuffer &inputs, uint32_t stride, std::span<const Projection> projections,
+                           const metal::MetalBuffer &output, uint32_t rows, const LinearScratch &scratch) const {
+  if (projections.empty()) return false;
+  const uint32_t outputs = projections.front().outputSize, width = projections.front().inputSize;
+  const uint64_t joined = uint64_t{outputs} * projections.size();
+  if (joined > UINT32_MAX || output.sizeBytes() < rows * joined * 2) return false;
+  std::vector<LinearPlan> plans;
+  for (const Projection &p : projections) {
+    if (p.outputSize != outputs || p.inputSize != width || p.lora || p.rotation) return false;
+    const std::vector<QuantizedSegment> &segments = p.blocks().segments;
+    if (segments.size() != 1 || segments.front().isFloat()) return false;
+    const LinearPlan &selected = plans.emplace_back(plan(p, rows, LinearEpilogue::None));
+    const LinearTile tile = selected.configuration().tile;
+    if ((tile != LinearTile::GgufColumn && tile != LinearTile::GgufMatrix) ||
+        selected.destination() != FloatOutput::BFloat16 || selected.storageRows() > stride)
+      return false;
+    // The partitions' sums and counters lie by the output's columns too.
+    const uint64_t splits = selected.configuration().splits;
+    if (splits > 1 && (scratch.partials.sizeBytes() < splits * selected.storageRows() * joined * sizeof(float) ||
+                       scratch.counters.sizeBytes() <
+                           ((rows + 15) / 16) * (joined / GGUF_COLUMN_COLUMNS) * sizeof(uint32_t)))
+      return false;
+  }
+  const uint64_t bytes = uint64_t{stride} * width * 2;
+  const size_t before = graph.dispatches().size();
+  for (size_t index = 0; index < projections.size(); ++index)
+    (void)add(graph,
+              {.input = backend.view(inputs, index * bytes, bytes), .output = output, .scratch = scratch,
+               .outputStride = static_cast<uint32_t>(joined), .outputColumn = static_cast<uint32_t>(index * outputs)},
+              projections[index], plans[index]);
+  graph.together(graph.dispatches().size() - before);
+  return true;
+}
 void Linear::addResidualProjection(metal::CommandGraph &graph, metal::MetalBuffer input, const Projection &p,
                                    metal::MetalBuffer residual, metal::MetalBuffer output, uint32_t rows,
                                    LinearScratch scratch, uint32_t chunkRows) const {

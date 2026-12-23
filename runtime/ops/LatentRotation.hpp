@@ -32,6 +32,10 @@ struct LatentRotationShape final {
   LatentRounding rounding = LatentRounding::None;
   bool normalize = false;
   float normEpsilon = 0.0f;
+  // With groupVectors, the output's vectors lie by groups of as many, each
+  // group's groupRows rows together (LatentRotationParams::group_vectors).
+  uint32_t groupVectors = 0;
+  uint32_t groupRows = 0;
 };
 
 struct LatentRotation final {
