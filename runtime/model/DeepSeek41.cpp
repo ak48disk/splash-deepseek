@@ -144,12 +144,17 @@ void requireDeepSeek41Layout(const DeepSeek41Layout &layout) {
 
 DeepSeek41EngramTables deepSeek41EngramTables(const GgufFile &target, const DeepSeek41Layout &layout) {
   const DeepSeek41Dimensions &d = layout.deepseek;
-  DeepSeek41EngramTables result{.table = {.name = "engram", .rowBytes = d.engramHeadDimension / 32 * 18},
-                                .format = GGUF_FMT_IQ4NL};
   const GgufTensor &table = target.require("per_layer_token_embd.weight");
-  if (table.type != ggml::kIQ4_NL || table.columns() != d.engramHeadDimension ||
-      table.bytes != table.rows() * result.table.rowBytes)
-    throw WeightStoreError("the Engram's tables are no IQ4_NL rows of the Engram's head width");
+  // Local patch: any format the gather reads as stored (IQ4_NL, Q5_K, Q6_K, Q8_0,
+  // BF16, ...), not IQ4_NL alone; the rows go through ops::Embedding, which reads
+  // every GGUF_FMT_* (GGUF_EMBEDDING_FORMATS). Upstream: IQ4_NL only.
+  const uint32_t format = gguf_format_of(table.type);
+  const uint64_t rowBytes = quant_stored_row_bytes(format, d.engramHeadDimension);
+  if (!rowBytes || rowBytes > kSparseRowMaximumBytes || table.columns() != d.engramHeadDimension ||
+      table.bytes != table.rows() * rowBytes)
+    throw WeightStoreError("the Engram's tables are no stored-format rows of the Engram's head width");
+  DeepSeek41EngramTables result{
+      .table = {.name = "engram", .rowBytes = static_cast<uint32_t>(rowBytes)}, .format = format};
   result.file = table.file;
   result.table.offset = target.source(table.file).dataOffset() + table.offset;
   result.table.rows = table.rows();
